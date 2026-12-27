@@ -1,0 +1,117 @@
+# Arquitetura
+
+## Visão geral
+
+O `asustuf-mux` é uma adaptação do `predator-mux` (MIT) para o ASUS TUF Gaming
+F15 FX507VV. O objetivo é mover o MUX do painel interno (eDP) entre a GPU
+integrada Intel e a GPU dedicada NVIDIA **sem reiniciar a sessão**, usando os
+controles privilegiados do Resource Manager (RM) da NVIDIA via módulo de kernel
+e o re-probe do KWin via udev.
+
+O Linux não tem uma API DRM/KMS de dynamic mux switching suportada. A solução
+segue o caminho do predator-mux:
+
+1. um módulo out-of-tree (`asustufmux`) obtém a tabela de operações do RM pelo
+   símbolo exportado `nvidia_get_rm_ops()` dos módulos open da NVIDIA;
+2. emite os controles `KERNEL_PRIVILEGED` de MUX:
+   `INIT_MUX_DATA`, `RUN_PRE_DISP_MUX_OPERATIONS`, `SWITCH_DISP_MUX`,
+   `RUN_POST_DISP_MUX_OPERATIONS`, `GET_DISP_MUX_STATUS`, entre outros;
+3. o script libera o connector no GPU de origem, aciona o RM, força detecção do
+   connector no GPU de destino e dispara udev `change` para o KWin reprovar o
+   output;
+4. o brilho é preservado por percentual entre os backlights disponíveis.
+
+## Componentes
+
+### `kernel/asustufmux.c`
+
+- `/proc/asustufmux` (modo 0200, somente root) aceita:
+  - `status` — somente leitura, sempre permitido;
+  - `dgpu`, `igpu` — sequência RM completa;
+  - `sw-dgpu`, `sw-igpu` — somente INIT + SWITCH (experimental).
+- ABI transcrita dos headers `620.85.02` do `open-gpu-kernel-modules`; o
+  módulo exige que `ops.version_string` seja exatamente `620.85.02`.
+- `force=1` permite carregar em driver divergente apenas para diagnóstico
+  somente leitura; comandos mutantes continuam bloqueados.
+- Travas de mutação (`mutation_block_reason()`):
+  - `allow_switch=1` (padrão 0 = read-only);
+  - `abi_exact` (versão do driver == `620.85.02`);
+  - DMI ASUS (system ou board vendor começa com ASUS);
+  - `manfid` e `productid` válidos fornecidos no carregamento;
+  - `nvds_ok`: filho ACPI do painel precisa ter `MXDS` e `MXDM` no namespace
+    da dGPU.
+- Deriva o `acpiId` do `_DOD` da dGPU (`0x8000A450` no FX507VV) e confirma o
+  filho `LCD0` com `MXDS`/`MXDM`.
+- Seleciona apenas display com `DFP_FLAG_EMBEDDED_DP` (bit 15), que responda
+  `GET_MUX_STATUS` e esteja em `muxDisplayMask` quando
+  `QUERY_DISPLAY_IDS_WITH_MUX` suporta.
+- `do_init()` envia `SET_ACPI_ID_MAPPING` + `INIT_MUX_DATA` com os IDs reais do
+  painel; IDs ausentes ou fora de faixa são recusados.
+
+### `bin/asustuf-mux-preflight`
+
+Executado como root, somente leitura:
+
+- valida DMI ASUS, GPUs, eDP nas duas GPUs, EDID real, IDs ACPI;
+- verifica driver `nvidia`, `nvidia_modeset`, exportação de `nvidia_get_rm_ops`
+  e igualdade de ABI;
+- carrega o módulo com `allow_switch=0` (nunca `1`), pede `status` e descarrega;
+- exige `muxDisplayMask != 0`, display eDP com `mode=DYNAMIC(switchable)` e
+  display selecionado; se algo falhar, retorna `RECUSA` (exit 1) e manda não
+  trocar.
+- O `acpiId` derivado é lido da linha de carga (`acpiid=0x...`) quando o
+  comando `status` não o repete.
+
+### `bin/asustuf-mux-status`
+
+Resumo sem root (`--sysfs-only`) e consulta RM opcional com root. Não troca o
+MUX; carrega o módulo somente sem `allow_switch`.
+
+### `bin/asustuf-mux-switch`
+
+- Uso: `sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]`.
+- Exige alvo explícito e a variável `ASUSTUF_MUX_OPT_IN=1`.
+- No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
+- Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
+  os IDs de referência NvDDS.
+- Captura o percentual de brilho antes da janela escura; depois aplica em todos
+  os backlights graváveis. Isso foi adaptado porque no FX507VV só há
+  `nvidia_wmi_ec_backlight` (não há `intel_backlight` no estado Hybrid).
+- Carrega o módulo com `allow_switch=1` e os IDs do painel; libera o connector
+  de origem, aciona o RM, pede detecção no destino e dispara udev `change`.
+- Verifica se o connector de destino conectou; em falha tenta reversão pelo RM
+  (sequência completa) e, se o painel continuar apagado, registra instruções de
+  TTY/reboot em vez de tentar ACPI/EC bruto ou reiniciar o compositor de forma
+  especulativa.
+- Logs em `/var/log/asus-tuf-mux/`.
+
+### `bin/asustuf-mux-reboot-wmi`
+
+Rota separada, opt-in (`ASUSTUF_MUX_WMI_OPT_IN=1`), que escreve nos atributos do
+`asus-armoury`:
+
+| Alvo | `dgpu_disable` | `gpu_mux_mode` | Resultado |
+|---|---|---|---|
+| `dgpu` | 0 | 0 | Ultimate (painel na dGPU) |
+| `hybrid` | 0 | 1 | Hybrid (iGPU conduz) |
+| `igpu` | 1 | 1 | Integrated/Eco (dGPU desligada) |
+
+Sempre exige reboot; não preserva sessão. Evita reescrever valor já igual para
+não provocar erro `EIO` de escrita no-op.
+
+### `systemd/asustuf-mux-switch@.service`
+
+Unidade oneshot opt-in, aceita apenas `igpu|dgpu`, procura o script em
+`/usr/lib`, `/usr/local/lib` ou `/opt`, usa `CHILD=1` para execução inline (sem
+detach) e define `TimeoutStartSec=300`. Não é habilitada no boot.
+
+## Decisões de segurança
+
+- Nada de ACPI/EC/GPIO/MMIO bruto; toda ação de MUX vai pelo RM da NVIDIA.
+- `allow_switch=0` por padrão; mutação só com opt-in explícito de script e do
+  módulo.
+- Recusa em ABI divergente, DMI não-ASUS, EDID ausente/errado, NvDDS ausente,
+  preflight com falha ou display sem `DYNAMIC`.
+- Sem fallback especulativo de ACPI; recuperação documentada em
+  `docs/recuperacao.md`.
+- Backlight tratado por percentual e descoberto dinamicamente.

@@ -1,0 +1,165 @@
+{
+  "collected_at": "2026-12-27T03:09:28.704Z",
+  "collected_at_local": "27/12/2026, 00:09:28",
+  "tool": "Node.js v26.15.1 fetch() via script inline (PowerShell)",
+  "repository": "https://github.com/NVIDIA/open-gpu-kernel-modules",
+  "tag": "620.85.02",
+  "api_tree_used": "https://api.github.com/repos/NVIDIA/open-gpu-kernel-modules/git/trees/620.85.02?recursive=1",
+  "read_only": true,
+  "failures": 0,
+  "files": [
+    {
+      "file": "nv-modeset-interface.h",
+      "source_path": "kernel-open/common/inc/nv-modeset-interface.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/kernel-open/common/inc/nv-modeset-interface.h",
+      "bytes": 4594,
+      "tree_blob_bytes": 4594,
+      "sha256": "faa580266814a503d998cb4e4975ffd73e5e960fbc5056fdeeea4b245a8b666f"
+    },
+    {
+      "file": "nv-gpu-info.h",
+      "source_path": "kernel-open/common/inc/nv-gpu-info.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/kernel-open/common/inc/nv-gpu-info.h",
+      "bytes": 1658,
+      "tree_blob_bytes": 1658,
+      "sha256": "73facf51c904453b8f3741b5b1015421017c7a3a9f692f6505841d9c0e430122"
+    },
+    {
+      "file": "nv-kernel-rmapi-ops.h",
+      "source_path": "src/nvidia/arch/nvalloc/unix/include/nv-kernel-rmapi-ops.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/arch/nvalloc/unix/include/nv-kernel-rmapi-ops.h",
+      "bytes": 2851,
+      "tree_blob_bytes": 2851,
+      "sha256": "697db4709d68c28dfe6168b1814ee5c7d3041d4d94b0d3ee3791883b58688494"
+    },
+    {
+      "file": "nvos.h",
+      "source_path": "src/common/sdk/nvidia/inc/nvos.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/sdk/nvidia/inc/nvos.h",
+      "bytes": 158397,
+      "tree_blob_bytes": 158397,
+      "sha256": "17b397b1c8b40b6c47756ab8b529ba3bc8510f8a3e667bfd641a8ea11ea3e7d2"
+    },
+    {
+      "file": "ctrl0073dfp.h",
+      "source_path": "src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073dfp.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073dfp.h",
+      "bytes": 89556,
+      "tree_blob_bytes": 89556,
+      "sha256": "6895252f450703876540673719916ba4f3fe5d93e357d3f43fc0bb0f9631e136"
+    },
+    {
+      "file": "ctrl0073system.h",
+      "source_path": "src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073system.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073system.h",
+      "bytes": 124343,
+      "tree_blob_bytes": 124343,
+      "sha256": "851e8dbf57469f1409cb98396f3d1ae46a059b1a6f86a2f74c9613011c618fba"
+    },
+    {
+      "file": "ctrl0073specific.h",
+      "source_path": "src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073specific.h",
+      "role": "required",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073specific.h",
+      "bytes": 168514,
+      "tree_blob_bytes": 168514,
+      "sha256": "1e4f1f8b410e144450c470b400f551d945880e6e99c673aa071a92e6da181981"
+    },
+    {
+      "file": "nv-acpi.c",
+      "source_path": "kernel-open/nvidia/nv-acpi.c",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/kernel-open/nvidia/nv-acpi.c",
+      "bytes": 41755,
+      "tree_blob_bytes": 41755,
+      "sha256": "6c94f07f147794d07f52717dab24f1f8e1aefefdc69e7e8f9e1f160890aab662"
+    },
+    {
+      "file": "acpi_common.c",
+      "source_path": "src/nvidia/src/kernel/platform/acpi_common.c",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/src/kernel/platform/acpi_common.c",
+      "bytes": 51846,
+      "tree_blob_bytes": 51846,
+      "sha256": "fdab8dcc09429b41208a82a11bc5b823205962cd69c77f484954a79a6ef5f5cc"
+    },
+    {
+      "file": "acpi_common.h",
+      "source_path": "src/nvidia/inc/kernel/platform/acpi_common.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/inc/kernel/platform/acpi_common.h",
+      "bytes": 5663,
+      "tree_blob_bytes": 5663,
+      "sha256": "7a374abbe147d73915fc635b3c3c319181a9c6475f2f79f7b8560377bd37fa94"
+    },
+    {
+      "file": "disp_common_ctrl_acpi.c",
+      "source_path": "src/nvidia/src/kernel/gpu/disp/disp_common_ctrl_acpi.c",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/src/kernel/gpu/disp/disp_common_ctrl_acpi.c",
+      "bytes": 40064,
+      "tree_blob_bytes": 40064,
+      "sha256": "99cb3b9d544bdacfaaea7821fef89cf9ec358be0e80a46793e669554e1b3dc93"
+    },
+    {
+      "file": "gpu_acpi_data.h",
+      "source_path": "src/nvidia/inc/kernel/gpu/gpu_acpi_data.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/inc/kernel/gpu/gpu_acpi_data.h",
+      "bytes": 4099,
+      "tree_blob_bytes": 4099,
+      "sha256": "1303a8cbcc2b85d49405a11011ca2685d895e30775d7bac6608ac311ccf56315"
+    },
+    {
+      "file": "acpidsmguids.h",
+      "source_path": "src/nvidia/interface/acpidsmguids.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/interface/acpidsmguids.h",
+      "bytes": 3964,
+      "tree_blob_bytes": 3964,
+      "sha256": "23841ccd4fa946337ff870559fbbc12025b89c78cf007b3a75a89f12f9a229c1"
+    },
+    {
+      "file": "acpigenfuncs.h",
+      "source_path": "src/nvidia/interface/acpigenfuncs.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/interface/acpigenfuncs.h",
+      "bytes": 4905,
+      "tree_blob_bytes": 4905,
+      "sha256": "e558f7936d0886f1ee7686a0561c31ca055414c5ebfec335cef8546a9f42635b"
+    },
+    {
+      "file": "mxm_spec.h",
+      "source_path": "src/common/inc/mxm_spec.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/inc/mxm_spec.h",
+      "bytes": 2436,
+      "tree_blob_bytes": 2436,
+      "sha256": "34a89d264d3162c149d5417f6d511e9944a8e0d9e7bb4328c76256d6561194f4"
+    },
+    {
+      "file": "nvacpitypes.h",
+      "source_path": "src/nvidia/interface/nvacpitypes.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/nvidia/interface/nvacpitypes.h",
+      "bytes": 1945,
+      "tree_blob_bytes": 1945,
+      "sha256": "093bd7d269fd7c38449e08e408314c16544e7cddd10500edb3b1c090c701c069"
+    },
+    {
+      "file": "nvhybridacpi.h",
+      "source_path": "src/common/inc/nvhybridacpi.h",
+      "role": "mirror-610.57.04",
+      "url": "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.85.02/src/common/inc/nvhybridacpi.h",
+      "bytes": 5729,
+      "tree_blob_bytes": 5729,
+      "sha256": "b3100992942973a284900037f4cb6411a3fcc66bb9e51c4d06d071bf5392f9e8"
+    }
+  ]
+}

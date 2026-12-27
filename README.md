@@ -1,284 +1,209 @@
-# predator-mux
+# asus-tuf-mux
 
-Runtime display-MUX switching for Acer Predator laptops on Linux: move the
-internal panel between the Intel iGPU and the NVIDIA dGPU **without restarting
-your session**.
+Adaptação experimental do [predator-mux](reference/predator-mux-main/) para o
+**ASUS TUF Gaming F15 FX507VV** (BIOS FX507VV.332, Intel UHD + RTX 4060 Laptop,
+painel BOE0B68 / NE156QHM-NY1), usando os controles privilegiados do Resource
+Manager (RM) do driver NVIDIA aberto para mover o MUX do painel interno entre a
+iGPU e a dGPU **com a sessão viva**.
 
-Measured on the development machine: **~1.1 s**, applications untouched,
-compositor process unchanged.
+> **AVISO**
+> - O preflight read-only foi validado no CachyOS (kernel `7.4.0-3-cachyos`,
+>   `nvidia-open 620.85.02`) e retornou **PASS**.
+> - A troca ao vivo **iGPU → dGPU → iGPU foi validada** em 2026-12-27
+>   (sessão preservada, janelas escuras de 1,36 s e 1,59 s, brilho 50%).
+>   Ainda faltam: ciclos repetidos, teste da reversão em falha e fallback WMI.
+> - Este projeto deriva de uma adaptação comunitária validada em um único Acer
+>   Predator; o caminho de troca no ASUS é experimental.
+> - Um erro de MUX pode deixar a tela apagada até reiniciar. Leia
+>   [docs/recuperacao.md](docs/recuperacao.md) antes de testar.
+> - O caminho de troca ao vivo exige opt-in explícito e não é ativado no boot.
+> - O projeto não distribui ROMs, ISOs nem arquivos de jogos, e não é afiliado à
+>   ASUS nem à NVIDIA.
 
-```
-$ sudo mux-switch dgpu
-dark window: 1.04s
-brightness matched: 16% -> nvidia_0 (16/100)
-OK: panel is on dgpu (card0-eDP-2 connected)
-SESSION PRESERVED: kwin pid unchanged (8713)
-```
+## Origem (fork)
 
-## Why this exists
+Fork de [ProgrmerJack/predator-mux](https://github.com/ProgrmerJack/predator-mux)
+(MIT), tendo como base o commit
+`96b82bd9596d36c2871a5fa82bbef5e10f1464d7`. A adaptação para o ASUS TUF
+FX507VV, as travas de segurança, os scripts e a documentação estão na branch
+`asus-tuf-fx507vv`; o branch `main` do fork mantém o upstream intacto.
 
-Every publicly available Linux MUX tool requires a reboot or a full session
-restart. `supergfxctl` states that a reboot is always required for the ASUS MUX
-because of how it works in ACPI. `vga_switcheroo` predates dynamic muxes and
-cannot switch while a modesetting client holds the GPU. NVIDIA proposed a DRM
-uAPI for dynamic mux switching in 2022; it has not landed.
+## Estado atual
 
-This switches the panel while the desktop keeps running.
-
-## Portability
-
-Nothing about a particular laptop is compiled in. Everything is derived at
-run time, and each value is printed so a failure says which step could not
-resolve:
-
-| Value | Where it comes from |
+| Etapa | Situação |
 |---|---|
-| Which DRM card is the dGPU / iGPU | PCI vendor id (`0x10de`, `0x8086`, `0x1002`) |
-| The panel's connector on each GPU | the first `eDP-*` on each card |
-| Backlight devices | `nvidia_*` and `intel_backlight` / `amdgpu_bl*` / `acpi_video*` |
-| Panel EDID `manfId`/`productId` | bytes 8..11 of the connector's EDID |
-| RM's `acpiId` for the panel | the dGPU's ACPI `_DOD`, else a display child's `_ADR` |
-| Which NVIDIA GPU to drive | the enumerated GPU whose ACPI namespace has a panel |
+| Coleta ACPI/EDID/WMI/Windows | Feita; ver [docs/indice-evidencias.md](docs/indice-evidencias.md) |
+| Módulo `asustufmux` | Compila em `7.4.0-3-cachyos`; ABI `620.85.02` |
+| Preflight read-only | **PASS** em `data/linux/preflight-pass-cachyos.log` |
+| Troca ao vivo (`asustuf-mux-switch`) | **Ida e volta validadas em 2026-12-27**: `dgpu` (janela escura 1,36 s) e `igpu` (1,59 s), sessão preservada, brilho 50% |
+| Fallback WMI com reboot (`asustuf-mux-reboot-wmi`) | Script criado; não testado |
+| systemd unit | Criada; não instalada/testada |
 
-DRM card numbering is assignment order, not identity — on the development
-machine the NVIDIA GPU is `card0` and the Intel one `card1`, the reverse of
-what the numbering suggests, and a USB display adapter is enough to renumber
-both. So none of these are fixed paths.
+Resultado relevante do preflight (`data/linux/preflight-pass-cachyos.log`):
 
-The ACPI id is the one NVIDIA does not derive either. `MuxInit()` in
-`nvkms-rm.c` sets a hard-coded table holding one machine
-(`acpiId = 0x8001a420`), commented as "a poor-man's alternative to the WDDM
-driver's `CDisplayMgr::NVInitializeACPIToDeviceMaskMap()`". The value is in
-firmware: `_DOD` on the GPU's ACPI device returns the display ids the adapter
-drives, and each display child repeats its own in `_ADR`. Bit 31 marks an id
-that follows the ACPI display-device layout, which is what separates it from
-the small indices firmware uses for other children. On the development machine
-both routes return `0x8000A450`, the value that used to be hard-coded.
+- `acpiId = 0x8000a450`, `NvDDS MXDS/MXDM` verificados no namespace da dGPU;
+- `muxDisplayMask = 0x00000800`;
+- display `0x00000800`: `eDP=1`, `dfpFlags=0x4208801b [DYNAMIC_MUX_CAPABLE]`,
+  `muxStatus=0x00000011` (`state=INTEGRATED_GPU`, `mode=DYNAMIC(switchable)`),
+  `EMBEDDED PANEL`, `[in muxDisplayMask]`;
+- o módulo selecionou o display `0x00000800`.
 
-**Driver version is checked, not assumed.** `nvidia_get_rm_ops()` rejects a
-version mismatch but writes the expected string back, so retrying always
-succeeds — which makes the handshake version-independent and therefore
-worthless as a guard. `nvmuxk` hand-copies `NVOS54_PARAMETERS` and the
-`NV0073_CTRL_*` structs from one release, and a layout change in a later driver
-would compile clean and send wrong bytes to a `KERNEL_PRIVILEGED` control. So
-the module compares the running driver against the release its ABI was read
-from and refuses unless they match. Re-check the structs, update
-`NVMUXK_ABI_VERSION`, or load with `force=1` if you have.
+Isso confirma que o RM no Linux reconhece o painel como MUX dinâmico. Em
+2026-12-27 a ida e a volta foram executadas com sucesso: `INIT_MUX_DATA`,
+`RUN_PRE`, `SWITCH_DISP_MUX`, `RUN_POST` na ida retornaram `0x0`; o painel
+conectou em `card0-eDP-2`; a volta (`igpu`) também reconectou `card1-eDP-1`
+apesar de o RM registrar `0x55` em `SWITCH_DISP_MUX` (estado mudou para
+`INTEGRATED_GPU` e o connector subiu). O brilho foi preservado e o KWin manteve
+o mesmo PID nos dois sentidos.
 
-**The panel ids are required, not defaulted.** A failed `INIT_MUX_DATA` wedges
-GSP's mux state until reboot, so sending ids belonging to some other panel is
-worse than sending none. `manfid`/`productid` default to 0 and the module
-refuses the call; `mux-switch` reads them off the connector and passes them.
+## Requisitos
 
-## Status and scope
+- ASUS TUF FX507VV (ou outra máquina ASUS com o mesmo NvDDS/MUX; adaptar/validar);
+- Kernel com `asus-armoury` e headers do kernel em execução;
+- Driver NVIDIA **open kernel modules** exportando `nvidia_get_rm_ops`
+  (aqui `nvidia-open 620.85.02`);
+- KDE Plasma/KWin em Wayland para a troca ao vivo (o handoff depende do
+  comportamento observado no KWin; validado originalmente em KWin 6.7.4, aqui
+  o alvo é KWin 6.8.4, ainda não testado ao vivo);
+- `udevadm`, `pgrep`, `awk`, `od`, `sed`, `basename` etc. (utilitários básicos).
 
-Developed and verified on **one machine**: an Acer Predator PHN16S-71
-(Intel Arrow Lake-S + RTX 5070 Laptop, BIOS V1.26, PI3DPX8121 mux), Linux 7.1.8,
-NVIDIA 610.57.04 open kernel modules, KDE Plasma 6.7.4 on Wayland.
+## Construir
 
-It drives NVIDIA's Resource Manager at kernel privilege. On hardware it does not
-understand, it can leave the display dark until reboot.
-
-**Run `mux-preflight` first.** It refuses rather than guesses. A failed
-`INIT_MUX_DATA` wedges GSP's mux state: every subsequent `GET_DISP_MUX_STATUS`
-returns `NV_ERR_NOT_SUPPORTED`, and that survives unloading the module. Only a
-reboot clears it. `INIT_MUX_DATA` also needs the panel's real EDID manufacturer
-and product ids, which differ per panel, so preflight reads the EDID and refuses
-if it does not match what the module would send.
-
-Keep a way back in: a second TTY, SSH, or a filesystem snapshot.
-
-## Requirements
-
-- A laptop whose internal panel is wired to **both** GPUs (an eDP connector
-  appears on each DRM card) and whose firmware reports mux mode `DYNAMIC`
-- NVIDIA open kernel modules exporting `nvidia_get_rm_ops`
-- Kernel build tree for the running kernel
-- For session-preserving switching, a compositor that survives losing all
-  outputs and re-probes on udev `change`. Verified on KWin 6.7.4.
-
-## Install
-
-From source:
-
-```sh
-git clone https://github.com/ProgrmerJack/predator-mux
-cd predator-mux
+```bash
+cd asus-tuf-mux
 make -C kernel
-sudo ./bin/mux-preflight        # must print PASS
 ```
 
-Or as a DKMS package, so the module survives kernel upgrades. `packaging/aur/`
-holds a PKGBUILD:
+Gera `kernel/asustufmux.ko` e `kernel/nvidia.symvers`. O `gen-symvers.sh` lê o
+CRC de `nvidia_get_rm_ops` do `nvidia.ko` instalado, quando aplicável.
 
-```sh
-cd packaging/aur && makepkg -si
-sudo mux-preflight              # must print PASS
+## Preflight (somente leitura; faça sempre antes)
+
+```bash
+sudo sh bin/asustuf-mux-preflight
 ```
 
-`make -C kernel` builds `nvmuxk` against the running kernel; DKMS builds it for
-each installed one. Either way `kernel/nvidia.symvers` is generated rather than
-shipped -- see below.
+O preflight carrega o `asustufmux` com `allow_switch=0`, consulta o RM em modo
+somente leitura e descarrega o módulo no final. Ele **não troca o MUX**. Se
+retornar `PASS`, os gates de segurança estão satisfeitos.
 
-### Why nvidia.symvers is generated
+Resumo sem root, ou consulta de status:
 
-`nvmuxk` calls `nvidia_get_rm_ops`, exported by `nvidia.ko`. Building an
-out-of-tree module against another module's symbol needs that symbol in a
-`Module.symvers`-format file, or modpost reports it undefined. The CRC in that
-file is not decoration: on a `CONFIG_MODVERSIONS` kernel it is recorded in the
-module's `__versions` section and compared against the exporting module at
-load. A hardcoded `0` loads fine on a kernel built without MODVERSIONS and is
-rejected with "disagrees about version of symbol" on one built with it.
-
-`kernel/gen-symvers.sh` reads it from the installed `nvidia.ko` instead --
-decompressing `.ko.zst`/`.xz`/`.gz` as needed, and taking the value of the
-absolute `__crc_nvidia_get_rm_ops` symbol that modpost emits when MODVERSIONS
-is on. When that symbol is absent the kernel was built without MODVERSIONS and
-`0` is then the correct answer rather than a fallback. DKMS passes
-`$kernelver`, so a build for a kernel that is not booted reads that kernel's
-driver, not the running one's.
-
-Only the **open** kernel modules export `nvidia_get_rm_ops`. The
-proprietary-only build does not, and preflight says so rather than failing at
-link time.
-
-## Use
-
-```sh
-sudo mux-switch dgpu            # panel -> NVIDIA, session preserved
-sudo mux-switch igpu            # panel -> Intel
-sudo mux-switch                 # toggle
+```bash
+sh bin/asustuf-mux-status --sysfs-only
+sudo sh bin/asustuf-mux-status --force-diag   # diagnóstico read-only com ABI divergente
 ```
 
-From a source checkout the same commands are `sudo ./bin/mux-switch ...`. The
-scripts resolve their own location, so both work.
+## Troca ao vivo (experimental; opt-in explícito)
 
-Both directions auto-revert if the panel does not come back, and fall back to a
-compositor restart only if that also fails. Logs go to `/var/log/predator-mux`.
+> **Não rode sem ler [docs/recuperacao.md](docs/recuperacao.md).**
+> Tenha um segundo TTY/SSH ou esteja pronto para reiniciar pelo botão de energia.
 
-To render on the dGPU as well as scan out from it, use the restart-based
-variants (see Limitations):
+```bash
+# mover o painel para a NVIDIA (MUX dGPU)
+sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu
 
-```sh
-sudo ./bin/mux-to-dgpu          # switch, then restart the session on the dGPU
-sudo ./bin/mux-to-igpu          # switch back, restart on the iGPU
+# voltar o painel para a Intel/AMD (MUX iGPU)
+sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch igpu
+
+# modo alternativo: só INIT + SWITCH, sem RUN_PRE/RUN_POST
+sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu switch-only
 ```
 
-## Driving it from a GUI
+O script:
 
-`systemd/predator-mux-switch@.service` runs the switch as its own unit, taking
-`igpu` or `dgpu` as the instance name:
+1. recusa sem root, sem `ASUSTUF_MUX_OPT_IN=1` ou sem alvo explícito;
+2. roda o preflight e recusa se ele não retornar `PASS`;
+3. carrega o módulo com `allow_switch=1` e os IDs EDID reais do conector
+   (nunca os IDs de referência do SSDT NvDDS);
+4. executa a sequência RM completa por padrão (`full`);
+5. libera o connector de origem, troca o MUX, pede detecção no destino e
+   dispara `udevadm trigger --action=change` para o KWin reprovar;
+6. preserva o percentual de brilho entre os backlights disponíveis
+   (neste ASUS atualmente só existe `nvidia_wmi_ec_backlight`);
+7. verifica o connector de destino; em falha tenta reverter pelo RM por uma
+   sequência completa e orienta recuperação por TTY/reboot.
 
-```sh
-sudo install -Dm644 systemd/predator-mux-switch@.service \
-    /etc/systemd/system/predator-mux-switch@.service
+Logs: `/var/log/asus-tuf-mux/switch-*.log` e `preflight-*.log` (ou
+`ASUSTUF_MUX_LOG_DIR`).
+
+## Fallback WMI (SEMPRE exige reboot; separado)
+
+Não é troca ao vivo. Use apenas se quiser a rota firmware/`asus-armoury`:
+
+```bash
+sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh bin/asustuf-mux-reboot-wmi dgpu
+sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh bin/asustuf-mux-reboot-wmi hybrid
+sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh bin/asustuf-mux-reboot-wmi igpu
+```
+
+- `dgpu` = Ultimate (`dgpu_disable=0`, `gpu_mux_mode=0`);
+- `hybrid` = Hybrid (`dgpu_disable=0`, `gpu_mux_mode=1`);
+- `igpu` = Integrated/Eco (`dgpu_disable=1`, `gpu_mux_mode=1`).
+
+O script grava direto no `asus-armoury` e avisa para reiniciar. Não chame
+`MXDS`/`SGOV`/`DEVS` por ACPI bruto.
+
+## systemd (opcional; não habilitado por padrão)
+
+Copie o projeto para `/usr/local/lib/asus-tuf-mux`, compile o módulo lá e
+instale a unidade:
+
+```bash
+sudo mkdir -p /usr/local/lib/asus-tuf-mux
+sudo cp -a bin kernel systemd docs README.md /usr/local/lib/asus-tuf-mux/
+sudo make -C /usr/local/lib/asus-tuf-mux/kernel
+sudo install -Dm644 /usr/local/lib/asus-tuf-mux/systemd/asustuf-mux-switch@.service \
+    /etc/systemd/system/asustuf-mux-switch@.service
 sudo systemctl daemon-reload
-sudo systemctl start predator-mux-switch@dgpu.service
+# só quando quiser, com alvo explícito:
+sudo systemctl start asustuf-mux-switch@dgpu.service
 ```
 
-The package installs it already. The unit finds `mux-switch` under
-`/usr/lib`, `/usr/local/lib` or `/opt`, so a packaged and a manual install both
-work without editing it.
+A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
+`CHILD=1` para executar inline (sem detach). Não habilite no boot.
 
-It exists because a desktop control panel usually cannot run the helper itself.
-A daemon written to be safe to leave running as root is normally sandboxed, and
-`ProtectKernelModules=true` -- or simply not holding `CAP_SYS_MODULE` -- makes
-`insmod nvmuxk.ko` return `EPERM`, so the helper aborts at its first step. This
-unit keeps the privileged part in one place with an explicit scope: it accepts
-exactly two instance names, and the daemon that starts it keeps every one of its
-own restrictions.
+## Estrutura
 
-Start it with `--no-block` from anything that has a response deadline. A switch
-takes several seconds including the probe loop, and this unit deliberately runs
-the helper in the foreground -- a `oneshot` that returned early would have its
-detached child reaped with the cgroup, mid-switch, with the panel owned by
-neither GPU.
+- `kernel/`: `asustufmux.c`, `Makefile`, `gen-symvers.sh`, `dkms.conf`.
+- `bin/asustuf-mux-preflight`: validação read-only completa (root).
+- `bin/asustuf-mux-status`: resumo read-only; com root consulta o RM (opcional).
+- `bin/asustuf-mux-switch`: troca ao vivo experimental (opt-in).
+- `bin/asustuf-mux-reboot-wmi`: fallback WMI com reboot (opt-in).
+- `systemd/asustuf-mux-switch@.service`: unidade oneshot opt-in.
+- `docs/`: arquitetura, validação, recuperação e índice de evidências.
+- `data/linux/`: logs de validação no Linux (versionados). Ver
+  [data/README.md](data/README.md); a coleta bruta Windows/ACPI/registro fica
+  local e fora do git por privacidade, tamanho e licenciamento.
+- `reference/`: predator-mux (MIT) e headers do open-gpu-kernel-modules
+  (MIT); `linux-v6.12-asus-wmi.*` (GPL-2.0-or-later, cópia de referência).
+- `tools/collect-windows.ps1`: script de coleta somente leitura no Windows.
+  Binários baixados (`iasl/`, `shellcheck/`, `.zip`) ficam fora do git.
+- `armoury-crate/`: cópia local somente para estudo da UI proprietária da ASUS;
+  **não redistribuir** e não versionar (≈836 MB), ignorada pelo `.gitignore`.
 
-## How it works
+## Segurança e limites
 
-1. `nvmuxk`, an out-of-tree module, reaches NVIDIA's RM at kernel privilege
-   through the exported `nvidia_get_rm_ops`. The mux controls are
-   `RMCTRL_FLAGS_KERNEL_PRIVILEGED` and unreachable from userspace at any uid.
-2. It runs NVIDIA's own sequence: `SET_ACPI_ID_MAPPING`, `INIT_MUX_DATA`,
-   `RUN_PRE_DISP_MUX_OPERATIONS`, `SWITCH_DISP_MUX`, `RUN_POST_DISP_MUX_OPERATIONS`.
-3. Around that, `mux-switch` makes the current owner release the panel and the
-   new owner pick it up, driving the compositor with synthetic udev events.
+- **Nunca** chame `DEVS(0x90016)`, `DEVS(0x90020)`, `SGOV` nem `MXDS` com
+  escrita (`0x01`/`0x11`) por ACPI bruto. A troca usa apenas o RM da NVIDIA.
+- **Nunca** use os IDs `09 E5 09 0A` / NE173QH-M-NY3 do SSDT NvDDS; o painel
+  real é `0xE509:0x0B68` / NE156QHM-NY1.
+- `allow_switch=0` por padrão no módulo; comandos mutantes exigem
+  `allow_switch=1`, ABI exata, DMI ASUS, EDID válido e NvDDS verificado.
+- O `gpu_mux_mode` do `asus-armoury` é uma rota de firmware que exige reboot;
+  não é ao vivo.
+- O KWin pode manter a composição na GPU primária de inicialização e copiar
+  para o output; a troca ao vivo é para o scanout/jogos em tela cheia, não
+  necessariamente para acelerar todo o desktop (ver README do predator-mux).
+- A legalidade de engenharia reversa/uso de firmware e software proprietário
+  varia; os arquivos da ASUS em `armoury-crate/` são proprietários.
 
-The session survives because KWin substitutes a virtual `PlaceholderOutput` when
-it has no real outputs and drops it when one returns, so the interval where
-neither GPU owns the panel is a case it already handles.
+## Créditos e licença
 
-## Findings
-
-**`RUN_PRE_DISP_MUX_OPERATIONS` is not unsupported; NVIDIA's driver cannot reach
-the working call.** With default flags it returns `NV_ERR_NOT_SUPPORTED` (0x56),
-which reads like a missing firmware feature. Sweeping the documented flag space
-shows it succeeds in both directions whenever `SR_ENTER_SKIP=YES`; only the
-PSR-entry sub-step is refused. That combination is unreachable from NVKMS,
-because `nvRmMuxPre()` in `nvkms-rm.c` does:
-
-```c
-params.flags = DRF_DEF(0073_CTRL_DFP, _DISP_MUX_FLAGS, _SR_ENTER_SKIP, _NO);
-if (state == MUX_STATE_DISCRETE) {
-    params.flags = NV0073_CTRL_DFP_DISP_MUX_FLAGS_SWITCH_TYPE_IGPU_TO_DGPU;  /* '=' not '|=' */
-```
-
-The skip bit is overwritten immediately after being set. Both constants are `0`,
-so it is numerically harmless, but the flag is dead code upstream.
-`nvRmMuxPost()` repeats the pattern and additionally passes the `SR_ENTER_SKIP`
-name for the `SR_EXIT_SKIP` field.
-
-**Writing a DRM connector's sysfs `status` does not notify userspace.**
-`drm_sysfs.c status_store()` sets `connector->force` and re-runs `fill_modes()`;
-it never calls `drm_kms_helper_hotplug_event()`. Follow it with
-`udevadm trigger --action=change /sys/class/drm/cardN`, or the compositor never
-learns anything happened.
-
-**Mux state is not connector state.** `SWITCH_DISP_MUX` returning `NV_OK` with
-`state=DISCRETE_GPU` does not mean the DRM connector came up. They are separate
-layers and must be verified separately.
-
-**NVKMS ships a manual mux API that is dead on almost all hardware.**
-`NVKMS_IOCTL_SWITCH_MUX` requires the display to be in `pDispEvo->muxDisplays`,
-which `MuxInit()` populates only through a hardcoded ACPI-id table holding a
-single entry (`acpiId = 0x8001a420`). NVIDIA's own comment describes it as "a
-poor-man's alternative to the WDDM driver's
-`CDisplayMgr::NVInitializeACPIToDeviceMaskMap()`".
-
-## Limitations
-
-- **A live switch does not move the compositor's own rendering.** KWin binds
-  its render device to `primaryGpu()->renderDevice()` at backend construction
-  (`drm_egl_backend.cpp`), and `primaryGpu()` is `m_gpus.front()`, fixed at
-  init, so desktop compositing keeps happening on whichever GPU was primary at
-  startup and is copied to the output via `MultiGpuSwapchain`.
-
-  This does **not** apply to applications. A fullscreen client whose buffer is
-  already on the output's GPU is scanned out directly, because
-  `EglGbmLayer::importScanoutBuffer()` only rejects buffers whose device differs
-  from the output's GPU. So with the panel muxed to the dGPU, a fullscreen game
-  rendering on the dGPU goes straight to the panel with no iGPU involvement and
-  no copy. The compositor is bypassed entirely for that surface.
-
-  If you want desktop compositing on the dGPU too, the restart-based scripts
-  make it primary through `KWIN_DRM_DEVICES`. Plasma 6.8 removes the copy cost
-  for the remaining cases (KWin MR !7101, dma-buf v6).
-- **The panel blanks for roughly a second.** A glitch-free handoff needs the
-  panel held in PSR across the switch. i915 tears PSR down on the CRTC-disable
-  path (`intel_psr_disable()`), and `intel_psr_pause()` calls `intel_psr_exit()`.
-  There is no in-tree way to hand a panel to another driver while it
-  self-refreshes; that is what the unlanded DRM mux uAPI was for.
-- Wayland and KWin only. Other compositors are untested.
-- Verified on one machine. Everything machine-specific is derived rather than
-  compiled in (see "Portability"), but derived is not the same as tested.
-
-## Author
-
-Abduxoliq Ashuraliyev, Independent Researcher, Tashkent, Uzbekistan
-ORCID [0009-0003-5482-5526](https://orcid.org/0009-0003-5482-5526)
-
-## Licence
-
-`kernel/nvmuxk.c` is `Dual MIT/GPL`. Everything else is MIT. See `LICENSE`.
-
-Not affiliated with, endorsed by, or supported by NVIDIA or Acer.
+Derivado de [predator-mux](https://github.com/ProgrmerJack/predator-mux)
+(`reference/predator-mux-main/`, MIT, Copyright (c) 2026 Abduxoliq Ashuraliyev).
+O módulo `kernel/asustufmux.c` é `Dual MIT/GPL`; os scripts e documentos deste
+repositório seguem a licença MIT (ver [LICENSE](LICENSE)), salvo os materiais
+proprietários de terceiros em `data/` e `armoury-crate/` (locais, não
+versionados) e os arquivos de referência sob suas próprias licenças (NVIDIA
+MIT; Linux GPL-2.0-or-later).

@@ -1,0 +1,410 @@
+#!/bin/sh
+# asustuf-mux-switch - troca EXPERIMENTAL do MUX do painel interno com a sessão
+# viva, usando os controles privilegiados do RM da NVIDIA pelo asustufmux.
+#
+# Uso (alvo explícito e opt-in obrigatórios):
+#   sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]
+#
+# O que este script faz, em ordem:
+#   1. exige root, ASUSTUF_MUX_OPT_IN=1, alvo explícito e preflight PASS;
+#   2. carrega o asustufmux com allow_switch=1 e os IDs EDID reais do painel;
+#   3. executa a sequência RM completa (INIT_MUX_DATA + RUN_PRE + SWITCH +
+#      RUN_POST) por padrão; "switch-only" usa apenas INIT + SWITCH;
+#   4. libera o connector no dono atual, troca o MUX, pede ao novo dono para
+#      detectar o painel e dispara udev "change" para o KWin reprovar;
+#   5. preserva o percentual de brilho entre os backlights disponíveis;
+#   6. verifica o connector de destino; em falha, tenta reverter pelo RM e
+#      mostra instruções de recuperação por TTY/reboot.
+#
+# AVISO: é experimental e foi validado somente até o preflight read-only no
+# ASUS TUF FX507VV. A troca ao vivo NÃO foi testada nesta máquina. Pode deixar
+# a tela apagada até um reboot. Leia docs/recuperacao.md antes de usar.
+#
+# Não chama ACPI/EC/GPIO/MMIO diretamente; toda ação de MUX passa pelo RM do
+# driver open da NVIDIA, com as travas do módulo (ABI exata, DMI ASUS, EDID
+# real e NvDDS MXDS/MXDM).
+set -u
+
+usage() {
+    cat <<'EOF'
+Uso: sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]
+
+  dgpu          move o painel interno para a NVIDIA (MUX dGPU)
+  igpu          move o painel interno de volta para a Intel/AMD (MUX iGPU)
+  full          sequência RM completa: INIT + RUN_PRE + SWITCH + RUN_POST (padrão)
+  switch-only   apenas INIT + SWITCH (experimental; pode não subir o connector)
+
+Variáveis:
+  ASUSTUF_MUX_OPT_IN=1   confirmação explícita obrigatória para trocar o MUX
+  ASUSTUF_MUX_LOG_DIR=... diretório de logs (padrão: /var/log/asus-tuf-mux)
+
+O script roda o preflight read-only antes de qualquer alteração; se o preflight
+não retornar PASS, ele recusa. A troca é executada em segundo plano e grava log.
+EOF
+}
+
+# Resolve caminhos independentemente do diretório corrente e do setsid.
+if [ -z "${MUX_SELF:-}" ]; then
+    MUX_SELF="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+fi
+BINDIR=$(dirname -- "$MUX_SELF")
+ROOTDIR=$(CDPATH= cd -- "$BINDIR/.." && pwd)
+DIR="$ROOTDIR/kernel"
+LOGDIR="${ASUSTUF_MUX_LOG_DIR:-/var/log/asus-tuf-mux}"
+mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    usage >&2
+    exit 2
+fi
+
+TARGET=$1
+PREOPS=${2:-full}
+case "$TARGET" in
+    dgpu|igpu) ;;
+    *) echo "ERRO: alvo inválido: $TARGET (use dgpu ou igpu)" >&2; usage >&2; exit 2 ;;
+esac
+case "$PREOPS" in
+    full|switch-only) ;;
+    *) echo "ERRO: modo inválido: $PREOPS (use full ou switch-only)" >&2; usage >&2; exit 2 ;;
+esac
+
+if [ "${ASUSTUF_MUX_OPT_IN:-0}" != "1" ]; then
+    echo "RECUSA: troca de MUX é opt-in explícito." >&2
+    echo "Rode: sudo ASUSTUF_MUX_OPT_IN=1 sh \"$MUX_SELF\" $TARGET ${PREOPS}" >&2
+    exit 2
+fi
+
+if [ "$(id -u)" != "0" ]; then
+    echo "ERRO: este script precisa de root: sudo ASUSTUF_MUX_OPT_IN=1 sh \"$MUX_SELF\" $TARGET" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Processo pai: mostra o preflight e só então destaca o trabalhador.
+# ---------------------------------------------------------------------------
+if [ "${CHILD:-0}" != "1" ]; then
+    PF_LOG="$LOGDIR/preflight-$(date +%Y%m%d-%H%M%S).log"
+    echo "asustuf-mux-switch: executando preflight somente leitura..."
+    if ! sh "$BINDIR/asustuf-mux-preflight" > "$PF_LOG" 2>&1; then
+        cat "$PF_LOG"
+        echo "RECUSA: preflight falhou; nada foi alterado." >&2
+        exit 1
+    fi
+    cat "$PF_LOG"
+
+    LOGF="$LOGDIR/switch-$(date +%Y%m%d-%H%M%S).log"
+    echo "Preflight PASS. Iniciando a troca para '$TARGET' ($PREOPS) em segundo plano."
+    echo "Log: $LOGF"
+    CHILD=1 PREFLIGHT_OK=1 ASUSTUF_MUX_OPT_IN=1 \
+        LOGF="$LOGF" MUX_SELF="$MUX_SELF" \
+        setsid nohup sh "$MUX_SELF" "$TARGET" "$PREOPS" >/dev/null 2>&1 </dev/null &
+    sleep 1
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Trabalhador (CHILD=1): roda inline (systemd) ou destacado pelo pai.
+# ---------------------------------------------------------------------------
+: "${LOGF:=$LOGDIR/switch-$(date +%Y%m%d-%H%M%S).log}"
+log() {
+    printf '%s\n' "$*" >> "$LOGF"
+    sync
+}
+
+if [ "${PREFLIGHT_OK:-0}" != "1" ]; then
+    log "=== preflight somente leitura (chamada pelo trabalhador) ==="
+    if ! sh "$BINDIR/asustuf-mux-preflight" >> "$LOGF" 2>&1; then
+        log "RECUSA: preflight falhou; nada foi alterado."
+        exit 1
+    fi
+fi
+
+# --- descoberta da máquina -------------------------------------------------
+IG_CARD=""
+NV_CARD=""
+for card in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+    [ -e "$card/device/vendor" ] || continue
+    case "$(cat "$card/device/vendor" 2>/dev/null || true)" in
+        0x8086|0x1002) [ -n "$IG_CARD" ] || IG_CARD=$card ;;
+        0x10de) [ -n "$NV_CARD" ] || NV_CARD=$card ;;
+    esac
+done
+if [ -z "$IG_CARD" ] || [ -z "$NV_CARD" ]; then
+    log "ERRO: iGPU ou dGPU não encontrada em /sys/class/drm; abortando."
+    exit 1
+fi
+
+IG_CONN=""
+NV_CONN=""
+for c in "$IG_CARD"-eDP-*; do [ -e "$c/status" ] && IG_CONN=$c && break; done
+for c in "$NV_CARD"-eDP-*; do [ -e "$c/status" ] && NV_CONN=$c && break; done
+if [ -z "$IG_CONN" ] || [ -z "$NV_CONN" ]; then
+    log "ERRO: o painel não aparece como eDP nas duas GPUs; abortando."
+    exit 1
+fi
+
+SYS_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null || true)
+case "$(printf '%s %s' "$SYS_VENDOR" "$BOARD_VENDOR" | tr '[:upper:]' '[:lower:]')" in
+    *asus*) ;;
+    *) log "ERRO: DMI não é ASUS; abortando."; exit 1 ;;
+esac
+
+# IDs reais do painel, lidos do conector (nunca do SSDT NvDDS).
+edid_ids() {
+    for c in "$IG_CONN" "$NV_CONN"; do
+        [ -r "$c/edid" ] || continue
+        n=$(wc -c < "$c/edid" 2>/dev/null || echo 0)
+        [ "${n:-0}" -ge 12 ] 2>/dev/null || continue
+        od -An -tx1 -j8 -N4 "$c/edid" 2>/dev/null | awk 'NF==4 { printf "manfid=0x%s%s productid=0x%s%s", $2, $1, $4, $3 }'
+        return 0
+    done
+    return 1
+}
+MODARGS=""
+if ! MODARGS=$(edid_ids); then
+    log "ERRO: não foi possível ler o EDID do painel; abortando."
+    exit 1
+fi
+MANF_ID=$(printf '%s\n' "$MODARGS" | sed -n 's/.*manfid=\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+PROD_ID=$(printf '%s\n' "$MODARGS" | sed -n 's/.*productid=\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+if [ -z "$MANF_ID" ] || [ -z "$PROD_ID" ] || \
+   [ "$MANF_ID" = "0x0000" ] || [ "$PROD_ID" = "0x0000" ]; then
+    log "ERRO: IDs EDID inválidos ($MODARGS); abortando."
+    exit 1
+fi
+if [ "$MANF_ID" = "0xe509" ] && [ "$PROD_ID" = "0x0a09" ]; then
+    log "ERRO: IDs do painel de referência NvDDS (09 E5 09 0A) detectados; abortando."
+    exit 1
+fi
+
+CUR_IG=$(cat "$IG_CONN/status" 2>/dev/null || true)
+CUR_NV=$(cat "$NV_CONN/status" 2>/dev/null || true)
+if [ "$TARGET" = "dgpu" ] && [ "$CUR_NV" = connected ]; then
+    log "NOTA: o painel já está conectado na dGPU; nada a fazer."
+    exit 0
+fi
+if [ "$TARGET" = "igpu" ] && [ "$CUR_IG" = connected ]; then
+    log "NOTA: o painel já está conectado na iGPU; nada a fazer."
+    exit 0
+fi
+
+if [ "$TARGET" = "dgpu" ]; then
+    FROM_CONN=$IG_CONN
+    FROM_CARD=$IG_CARD
+    TO_CONN=$NV_CONN
+    TO_CARD=$NV_CARD
+    CMD=dgpu
+    [ "$PREOPS" = "switch-only" ] && CMD=sw-dgpu
+else
+    FROM_CONN=$NV_CONN
+    FROM_CARD=$NV_CARD
+    TO_CONN=$IG_CONN
+    TO_CARD=$IG_CARD
+    CMD=igpu
+    [ "$PREOPS" = "switch-only" ] && CMD=sw-igpu
+fi
+
+# --- brilho: captura percentual antes da janela escura ---------------------
+capture_brightness_pct() {
+    for b in /sys/class/backlight/*; do
+        [ -d "$b" ] || continue
+        m=$(cat "$b/max_brightness" 2>/dev/null || true)
+        c=$(cat "$b/brightness" 2>/dev/null || true)
+        case "$m" in ''|*[!0-9]*) continue ;; esac
+        [ "$m" -gt 0 ] || continue
+        case "$c" in ''|*[!0-9]*) continue ;; esac
+        echo $(( c * 100 / m ))
+        return 0
+    done
+    return 1
+}
+apply_brightness_pct() {
+    pct=$1
+    applied=0
+    for b in /sys/class/backlight/*; do
+        [ -d "$b" ] || continue
+        m=$(cat "$b/max_brightness" 2>/dev/null || true)
+        case "$m" in ''|*[!0-9]*) continue ;; esac
+        [ "$m" -gt 0 ] || continue
+        if [ ! -w "$b/brightness" ]; then
+            log "brightness: $(basename "$b") não gravável"
+            continue
+        fi
+        v=$(( pct * m / 100 ))
+        [ "$v" -lt 1 ] && v=1
+        if printf '%s\n' "$v" > "$b/brightness" 2>/dev/null; then
+            log "brightness: ${pct}% -> $(basename "$b") ($v/$m)"
+            applied=1
+        else
+            log "brightness: falha ao escrever em $(basename "$b")"
+        fi
+    done
+    [ "$applied" = "1" ]
+}
+
+PCT=$(capture_brightness_pct || true)
+
+log "=== asustuf-mux-switch -> $TARGET cmd=$CMD preops=$PREOPS $(date -Is) ==="
+log "cards: igpu=$(basename "$IG_CARD") dgpu=$(basename "$NV_CARD") painel: $(basename "$IG_CONN") + $(basename "$NV_CONN")"
+log "modargs: $MODARGS allow_switch=1"
+log "antes: $(basename "$IG_CONN")=$CUR_IG $(basename "$NV_CONN")=$CUR_NV"
+for b in /sys/class/backlight/*; do
+    [ -d "$b" ] || continue
+    log "backlight antes: $(basename "$b")=$(cat "$b/brightness" 2>/dev/null || echo '?')/$(cat "$b/max_brightness" 2>/dev/null || echo '?')"
+done
+log "brilho capturado: ${PCT:-indisponível}%"
+KWIN_PID_BEFORE=$(pgrep -x kwin_wayland 2>/dev/null | head -n 1 || true)
+log "kwin pid antes: ${KWIN_PID_BEFORE:-nenhum}"
+
+N=$(dmesg 2>/dev/null | wc -l || echo 0)
+
+# Se algo inesperado (inclusive variável não definida sob set -u) matar o
+# trabalhador durante a janela escura, não deixe o connector forçado em "off"
+# nem o módulo carregado.  O trap não tenta adivinhar ACPI/RM: só devolve o
+# controle do connector ao kernel, dispara udev e descarrega o módulo.
+DARK_STARTED=0
+SWITCH_DONE=0
+cleanup() {
+    rc=$?
+    if [ "${DARK_STARTED:-0}" = "1" ] && [ "${SWITCH_DONE:-0}" != "1" ]; then
+        log "ERRO INESPERADO (rc=$rc) durante a janela escura; limpando status forçados e módulo..."
+        printf 'detect\n' > "$FROM_CONN/status" 2>/dev/null || true
+        printf 'detect\n' > "$TO_CONN/status" 2>/dev/null || true
+        udevadm trigger --action=change "$FROM_CARD" 2>/dev/null || true
+        udevadm trigger --action=change "$TO_CARD" 2>/dev/null || true
+        udevadm settle --timeout=2 2>/dev/null || true
+        rmmod asustufmux 2>/dev/null || true
+        if [ -n "${PCT:-}" ]; then apply_brightness_pct "$PCT" || true; fi
+        log "cleanup de emergência concluído; se a tela não voltar, use TTY/SSH e reinicie."
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+load_asustufmux() {
+    if [ -f "$DIR/asustufmux.ko" ]; then
+        # shellcheck disable=SC2086  # MODARGS precisa virar dois parâmetros
+        insmod "$DIR/asustufmux.ko" allow_switch=1 $MODARGS
+    else
+        # shellcheck disable=SC2086
+        modprobe asustufmux allow_switch=1 $MODARGS
+    fi
+}
+
+# --- 1. carrega o módulo com o painel ainda aceso --------------------------
+rmmod asustufmux 2>/dev/null || true
+if ! load_asustufmux; then
+    log "FALHA: não foi possível carregar o asustufmux com allow_switch=1; painel intocado."
+    exit 1
+fi
+if [ ! -e /proc/asustufmux ]; then
+    log "FALHA: /proc/asustufmux não apareceu após o carregamento; abortando."
+    rmmod asustufmux 2>/dev/null || true
+    exit 1
+fi
+log "asustufmux carregado (allow_switch=1) com o painel ainda aceso"
+
+# ======================= JANELA ESCURA COMEÇA AQUI =========================
+DARK_STARTED=1
+T0=$(date +%s.%N)
+
+# --- 2. dono atual libera o painel -----------------------------------------
+log "etapa 2: liberando $(basename "$FROM_CONN") (off) e disparando udev change em $(basename "$FROM_CARD")"
+if ! printf 'off\n' > "$FROM_CONN/status" 2>/dev/null; then
+    log "FALHA: não foi possível escrever 'off' em $(basename "$FROM_CONN")/status; abortando sem trocar o MUX."
+    exit 1
+fi
+udevadm trigger --action=change "$FROM_CARD" 2>/dev/null || true
+udevadm settle --timeout=3 2>/dev/null || true
+sleep 0.4
+log "etapa 2: ok (status $(basename "$FROM_CONN")=$(cat "$FROM_CONN/status" 2>/dev/null || echo '?'))"
+
+# --- 3. troca o MUX pelo RM (sequência completa por padrão) ----------------
+log "etapa 3: enviando comando '$CMD' para /proc/asustufmux"
+if ! printf '%s\n' "$CMD" > /proc/asustufmux 2>/dev/null; then
+    log "AVISO: escrita '$CMD' em /proc/asustufmux falhou; veja dmesg"
+else
+    log "etapa 3: comando '$CMD' aceito pela escrita; aguardando detecção"
+fi
+
+# --- 4. novo dono detecta o painel; udev avisa o KWin ----------------------
+i=0
+while [ "$i" -lt 10 ]; do
+    printf 'detect\n' > "$TO_CONN/status" 2>/dev/null || true
+    udevadm trigger --action=change "$TO_CARD" 2>/dev/null || true
+    udevadm settle --timeout=2 2>/dev/null || true
+    [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ] && break
+    i=$((i + 1))
+    if [ "$i" -le 3 ]; then sleep 0.3; else sleep 1.5; fi
+    [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ] && break
+    log "probe $i: $(basename "$TO_CONN")=$(cat "$TO_CONN/status" 2>/dev/null || echo '?')"
+done
+
+T1=$(date +%s.%N)
+# ======================== JANELA ESCURA TERMINA AQUI ========================
+log "janela escura: $(awk -v a="$T0" -v b="$T1" 'BEGIN { printf "%.2f", b - a }')s"
+log "depois: $(basename "$IG_CONN")=$(cat "$IG_CONN/status" 2>/dev/null || echo '?') $(basename "$NV_CONN")=$(cat "$NV_CONN/status" 2>/dev/null || echo '?') edid=$(wc -c < "$TO_CONN/edid" 2>/dev/null || echo 0)B"
+
+dmesg 2>/dev/null | tail -n +"$((N + 1))" | grep -iE 'asustufmux|NVRM' | tail -n 24 >> "$LOGF"
+sync
+rmmod asustufmux 2>/dev/null || true
+
+# --- 5. brilho no novo dono ------------------------------------------------
+if [ -n "$PCT" ]; then
+    apply_brightness_pct "$PCT" || log "brightness: nenhum backlight pôde ser ajustado (continuando)"
+else
+    log "brightness: percentual não pôde ser lido antes da troca (continuando)"
+fi
+
+# --- 6. verifica e reverte em caso de falha --------------------------------
+KWIN_PID_AFTER=$(pgrep -x kwin_wayland 2>/dev/null | head -n 1 || true)
+if [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ]; then
+    log "OK: painel em $TARGET ($(basename "$TO_CONN") connected)"
+    if [ -n "$KWIN_PID_AFTER" ] && [ "$KWIN_PID_BEFORE" = "$KWIN_PID_AFTER" ]; then
+        log "SESSÃO PRESERVADA: kwin pid inalterado ($KWIN_PID_AFTER)"
+    else
+        log "NOTA: kwin pid mudou (${KWIN_PID_BEFORE:-nenhum} -> ${KWIN_PID_AFTER:-nenhum}) - painel moveu, mas a sessão pode ter sido perdida"
+    fi
+    SWITCH_DONE=1
+    log "=== concluído $(date -Is) ==="
+    exit 0
+fi
+
+log "FALHA: $(basename "$TO_CONN") não conectou (status=$(cat "$TO_CONN/status" 2>/dev/null || echo '?') ). Revertendo pelo RM."
+if load_asustufmux; then
+    if [ "$TARGET" = "dgpu" ]; then REV=igpu; else REV=dgpu; fi
+    log "reversão: enviando '$REV' (sequência completa)"
+    printf '%s\n' "$REV" > /proc/asustufmux 2>/dev/null || log "AVISO: escrita de reversão falhou"
+    sleep 1
+    rmmod asustufmux 2>/dev/null || true
+else
+    log "ERRO: não foi possível recarregar o asustufmux para reverter pelo RM"
+fi
+
+# Limpa qualquer status forçado para o kernel detectar de verdade.
+printf 'detect\n' > "$IG_CONN/status" 2>/dev/null || true
+printf 'detect\n' > "$NV_CONN/status" 2>/dev/null || true
+udevadm trigger --action=change "$IG_CARD" 2>/dev/null || true
+udevadm trigger --action=change "$NV_CARD" 2>/dev/null || true
+udevadm settle --timeout=3 2>/dev/null || true
+sleep 2
+if [ -n "$PCT" ]; then apply_brightness_pct "$PCT" || true; fi
+log "após reversão: $(basename "$IG_CONN")=$(cat "$IG_CONN/status" 2>/dev/null || echo '?') $(basename "$NV_CONN")=$(cat "$NV_CONN/status" 2>/dev/null || echo '?')"
+
+if [ "$(cat "$IG_CONN/status" 2>/dev/null || true)" != connected ] && \
+   [ "$(cat "$NV_CONN/status" 2>/dev/null || true)" != connected ]; then
+    log "PAINEL AINDA APAGADO. Não tente ACPI/EC bruto. Use outro TTY/SSH e execute 'systemctl reboot' (ou desligue pelo botão de energia)."
+else
+    log "painel voltou em pelo menos uma GPU; verifique a sessão antes de tentar novamente."
+fi
+log "=== falhou $(date -Is) ==="
+SWITCH_DONE=1
+exit 1

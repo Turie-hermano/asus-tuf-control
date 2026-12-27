@@ -1,0 +1,58 @@
+asustuf-mux preflight (adaptação ASUS TUF do predator-mux - experimental)
+========================================================================
+
+[1] privilégios
+  [OK]    executando como root
+
+[2] máquina (DMI)
+      vendor : ASUSTeK COMPUTER INC.
+      board  : ASUSTeK COMPUTER INC.
+      modelo : ASUS TUF Gaming F15 FX507VV_FX507VV
+      BIOS   : FX507VV.332
+  [OK]    DMI de sistema ASUS
+
+[3] GPUs e conectores do painel
+  [OK]    iGPU Intel: card1
+  [OK]    dGPU NVIDIA: card0
+  [OK]    painel exposto como eDP nas duas GPUs: card1-eDP-1 + card0-eDP-2
+      agora: card1-eDP-1=connected card0-eDP-2=disconnected
+
+[4] identidade EDID do painel
+  [NOTA]  lendo EDID de card1-eDP-1 (256 bytes)
+  [OK]    cabeçalho EDID válido (00 FF FF FF FF FF FF 00)
+  [OK]    checksum do primeiro bloco de 128 bytes confere (soma mod 256 = 0)
+  [OK]    IDs do painel lidos do conector: manfId=0xE509 productId=0x0B68
+
+[4b] id ACPI do painel
+      nó ACPI da dGPU: \_SB_.PC00.PEG1.PEGP
+      \_SB_.PC00.PEG1.PEGP.LCD0 _ADR=0x8000a450
+  [OK]    id ACPI do painel 0x8000a450 (bit 31 setado)
+
+[4c] acpi_call opcional (somente leitura; nunca carrega o módulo)
+  [NOTA]  acpi_call não está carregado (o preflight não carrega módulos); diagnóstico ACPI opcional pulado
+
+[5] driver NVIDIA
+  [OK]    nvidia.ko carregado (versão 620.85.02)
+  [OK]    nvidia_modeset carregado
+  [OK]    nvidia_get_rm_ops exportado (rota RM em privilégio de kernel disponível)
+  [NOTA]  ABI transcrita no módulo: 620.85.02
+  [OK]    versão do driver igual à ABI do módulo (620.85.02)
+
+[6] módulo asustufmux
+  [OK]    módulo compilado no checkout: /home/turie/Documentos/asus-tuf-mux/kernel/asustufmux.ko
+  [OK]    vermagic compatível com o kernel em execução (7.4.0-3-cachyos)
+
+[7] capacidade de mux ao vivo (controles RM somente leitura)
+  [OK]    módulo carregou em modo somente leitura (allow_switch=0)
+  [OK]    ABI do driver confere com a do módulo
+  [OK]    módulo reconheceu DMI ASUS
+  [OK]    NvDDS MXDS/MXDM verificados no namespace ACPI da dGPU
+  [OK]    IDs EDID do painel aceitos pelo módulo
+  [OK]    módulo derivou o id ACPI do painel: 0x8000a450 (bit 31 setado)
+  [OK]    GPU reporta display com mux: muxDisplayMask=0x00000800
+  [OK]    display eDP em mode=DYNAMIC(switchable)
+        id 0x00000800: eDP=1 dfpFlags=0x4208801b[DYNAMIC_MUX_CAPABLE]  muxStatus 0x00000011 state=INTEGRATED_GPU mode=DYNAMIC(switchable)  <== EMBEDDED PANEL  [in muxDisplayMask]
+  [OK]    display selecionado pelo módulo (eDP + status + máscara): 0x00000800
+
+========================================================================
+PASS: pré-requisitos verificados. Isto não comprova que a troca ao vivo funcionará nesta máquina.

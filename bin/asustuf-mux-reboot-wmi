@@ -1,0 +1,141 @@
+#!/bin/sh
+# asustuf-mux-reboot-wmi - rota alternativa e SEPARADA para trocar o MUX pelo
+# driver asus-armoury. Esta rota SEMPRE exige reboot; não preserva a sessão.
+#
+# Uso:
+#   sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh bin/asustuf-mux-reboot-wmi dgpu|hybrid|igpu
+#
+# Alvos (pares dgpu_disable, gpu_mux_mode do asus-armoury):
+#   dgpu    -> Ultimate:  dgpu_disable=0, gpu_mux_mode=0  (painel direto na dGPU)
+#   hybrid  -> Hybrid:    dgpu_disable=0, gpu_mux_mode=1  (iGPU conduz, dGPU sob demanda)
+#   igpu    -> Integrated: dgpu_disable=1, gpu_mux_mode=1 (dGPU desligada; só iGPU)
+#
+# NÃO use este script esperando troca ao vivo. O caminho experimental de troca
+# com a sessão viva é o bin/asustuf-mux-switch; este aqui é o fallback
+# explícito que grava a configuração no firmware e exige reiniciar.
+set -u
+
+usage() {
+    cat <<'EOF'
+Uso: sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh bin/asustuf-mux-reboot-wmi dgpu|hybrid|igpu
+
+  dgpu    Ultimate: painel direto na dGPU (dgpu_disable=0, gpu_mux_mode=0)
+  hybrid  Hybrid: iGPU conduz, dGPU sob demanda (dgpu_disable=0, gpu_mux_mode=1)
+  igpu    Integrated/Eco: dGPU desligada, só iGPU (dgpu_disable=1, gpu_mux_mode=1)
+
+Esta rota SEMPRE exige REINICIAR o sistema para aplicar. Ela não preserva a
+sessão e não usa os controles RM do asustufmux.
+
+Variável obrigatória:
+  ASUSTUF_MUX_WMI_OPT_IN=1   confirmação explícita desta rota com reboot
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+if [ "$#" -ne 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+TARGET=$1
+case "$TARGET" in
+    dgpu|hybrid|igpu) ;;
+    *) echo "ERRO: alvo inválido: $TARGET (use dgpu, hybrid ou igpu)" >&2; usage >&2; exit 2 ;;
+esac
+
+if [ "${ASUSTUF_MUX_WMI_OPT_IN:-0}" != "1" ]; then
+    echo "RECUSA: esta rota exige opt-in explícito e reinício." >&2
+    echo "Rode: sudo ASUSTUF_MUX_WMI_OPT_IN=1 sh \"$0\" $TARGET" >&2
+    exit 2
+fi
+
+if [ "$(id -u)" != "0" ]; then
+    echo "ERRO: este script precisa de root." >&2
+    exit 1
+fi
+
+SYS_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null || true)
+case "$(printf '%s %s' "$SYS_VENDOR" "$BOARD_VENDOR" | tr '[:upper:]' '[:lower:]')" in
+    *asus*) ;;
+    *) echo "ERRO: DMI não é ASUS; abortando." >&2; exit 1 ;;
+esac
+
+GPU_MUX_ATTR=""
+DGPU_DISABLE_ATTR=""
+for p in \
+    /sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/current_value \
+    /sys/devices/platform/asus-nb-wmi/gpu_mux_mode; do
+    if [ -e "$p" ]; then GPU_MUX_ATTR=$p; break; fi
+done
+for p in \
+    /sys/class/firmware-attributes/asus-armoury/attributes/dgpu_disable/current_value \
+    /sys/devices/platform/asus-nb-wmi/dgpu_disable; do
+    if [ -e "$p" ]; then DGPU_DISABLE_ATTR=$p; break; fi
+done
+if [ -z "$GPU_MUX_ATTR" ] || [ -z "$DGPU_DISABLE_ATTR" ]; then
+    echo "ERRO: atributos do asus-armoury (gpu_mux_mode/dgpu_disable) não encontrados." >&2
+    echo "      Este kernel/driver não expõe a rota WMI de MUX; use o caminho RM (asustuf-mux-switch)." >&2
+    exit 1
+fi
+
+echo "asustuf-mux-reboot-wmi (rota que EXIGE REBOOT)"
+echo "  atributo gpu_mux_mode : $GPU_MUX_ATTR (atual: $(cat "$GPU_MUX_ATTR" 2>/dev/null || echo '?'))"
+echo "  atributo dgpu_disable : $DGPU_DISABLE_ATTR (atual: $(cat "$DGPU_DISABLE_ATTR" 2>/dev/null || echo '?'))"
+echo "  alvo                  : $TARGET"
+echo
+
+set_attr() {
+    name=$1
+    path=$2
+    want=$3
+    cur=$(cat "$path" 2>/dev/null || true)
+    case "$cur" in
+        ''|*[!0-9]*) echo "ERRO: não foi possível ler $name em $path (valor='$cur')." >&2; exit 1 ;;
+    esac
+    if [ "$cur" = "$want" ]; then
+        echo "  $name já está em $want"
+        return 0
+    fi
+    if ! printf '%s\n' "$want" > "$path" 2>/dev/null; then
+        echo "ERRO: falha ao gravar $name=$want em $path." >&2
+        echo "      Verifique se há apps usando a dGPU (Eco pode retornar EBUSY) e tente de novo." >&2
+        exit 1
+    fi
+    sleep 0.2
+    new=$(cat "$path" 2>/dev/null || true)
+    if [ "$new" != "$want" ]; then
+        echo "ERRO: $name ficou em '$new' (esperado $want)." >&2
+        exit 1
+    fi
+    echo "  $name: $cur -> $new"
+}
+
+case "$TARGET" in
+    dgpu)
+        # Ultimate: primeiro garante a dGPU habilitada, depois roteia o painel.
+        set_attr dgpu_disable "$DGPU_DISABLE_ATTR" 0
+        set_attr gpu_mux_mode "$GPU_MUX_ATTR" 0
+        ;;
+    hybrid)
+        set_attr dgpu_disable "$DGPU_DISABLE_ATTR" 0
+        set_attr gpu_mux_mode "$GPU_MUX_ATTR" 1
+        ;;
+    igpu)
+        # Integrated/Eco: primeiro tira o painel da dGPU, depois desabilita a dGPU.
+        set_attr gpu_mux_mode "$GPU_MUX_ATTR" 1
+        set_attr dgpu_disable "$DGPU_DISABLE_ATTR" 1
+        ;;
+esac
+
+echo
+echo "Configuração gravada. Esta rota só tem efeito após REINICIAR o sistema."
+echo "Não é troca ao vivo; a sessão atual continua na GPU antiga até o reboot."
+echo "Para aplicar: systemctl reboot"
+echo "Para conferir depois do reboot:"
+echo "  cat $GPU_MUX_ATTR"
+echo "  cat $DGPU_DISABLE_ATTR"
+exit 0

@@ -1,0 +1,346 @@
+#!/bin/sh
+# asustuf-mux-status - resumo SOMENTE LEITURA do estado do mux na adaptação
+# ASUS TUF do predator-mux.
+#
+# Sem root (ou com --sysfs-only): mostra DMI, GPUs, conectores eDP, EDID do
+# painel, driver NVIDIA, módulos e o atributo asus-wmi gpu_mux_mode, sem
+# carregar nada e sem consultar o RM.
+#
+# Com root: carrega o asustufmux em modo SOMENTE LEITURA (allow_switch=0; nunca
+# passa allow_switch=1), escreve "status" em /proc/asustufmux, imprime as
+# linhas do dmesg e descarrega o módulo se foi este script que o carregou.
+# Nunca emite comandos que trocam o mux, nunca chama INIT_MUX_DATA, nunca
+# escreve em ACPI/EC/GPIO/MMIO.  Um módulo já carregado é apenas consultado
+# (com "status") e não é descarregado.
+#
+# --force-diag: se o driver divergir da ABI, tenta carregar com force=1 APENAS
+# para diagnóstico somente leitura.  O módulo continua sem allow_switch e
+# recusa qualquer comando mutante quando a ABI difere; portanto isso NUNCA
+# habilita troca.
+set -u
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BIN_KO="$DIR/kernel/asustufmux.ko"
+MODE=full
+FORCE_DIAG=0
+LOADED_BY_STATUS=0
+
+say()  { printf '%s\n' "$*"; }
+note() { printf '  [NOTA]  %s\n' "$*"; }
+ok()   { printf '  [OK]    %s\n' "$*"; }
+bad()  { printf '  [FALHA] %s\n' "$*"; }
+
+usage() {
+    cat <<'EOF'
+Uso: sh asustuf-mux-status [--sysfs-only | --force-diag]
+
+  (sem opção)     resumo sysfs; com root, também consulta o RM em modo
+                  somente leitura via asustufmux (allow_switch=0)
+  --sysfs-only    não carrega o módulo nem consulta o RM
+  --force-diag    com root: se a ABI do driver divergir, carrega com force=1
+                  APENAS para diagnóstico somente leitura (nunca habilita troca)
+  -h, --help      esta ajuda
+
+Este comando é somente leitura. Para trocar o mux use asustuf-mux-switch
+(experimental, opt-in) ou asustuf-mux-reboot-wmi (exige reboot).
+EOF
+}
+
+cleanup() {
+    if [ "$LOADED_BY_STATUS" = 1 ]; then
+        rmmod asustufmux 2>/dev/null || true
+        LOADED_BY_STATUS=0
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+for arg in "$@"; do
+    case "$arg" in
+        --sysfs-only) MODE=sysfs ;;
+        --force-diag) FORCE_DIAG=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            say "ERRO: argumento desconhecido: $arg"
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+say "asustuf-mux status (somente leitura) - adaptação ASUS TUF do predator-mux"
+say "========================================================================"
+
+# --- máquina --------------------------------------------------------------
+VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null || true)
+PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+BIOS=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)
+say "[máquina]"
+say "  vendor : ${VENDOR:-desconhecido} | board : ${BOARD_VENDOR:-desconhecido}"
+say "  modelo : ${PRODUCT:-desconhecido}"
+say "  BIOS   : ${BIOS:-desconhecido}"
+
+# --- GPUs, conectores, backlights ----------------------------------------
+say "[GPUs, conectores eDP e backlights]"
+IG_CARD=""
+NV_CARD=""
+IG_VENDOR=""
+for card in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+    [ -e "$card/device/vendor" ] || continue
+    v=$(cat "$card/device/vendor" 2>/dev/null || true)
+    case "$v" in
+        0x8086)
+            [ -n "$IG_CARD" ] || { IG_CARD=$card; IG_VENDOR=Intel; }
+            ;;
+        0x1002)
+            [ -n "$IG_CARD" ] || { IG_CARD=$card; IG_VENDOR=AMD; }
+            ;;
+        0x10de)
+            [ -n "$NV_CARD" ] || NV_CARD=$card
+            ;;
+    esac
+done
+if [ -n "$IG_CARD" ]; then
+    say "  iGPU   : $(basename "$IG_CARD") ($IG_VENDOR)"
+else
+    say "  iGPU   : nenhuma"
+fi
+if [ -n "$NV_CARD" ]; then
+    say "  dGPU   : $(basename "$NV_CARD") (NVIDIA)"
+else
+    say "  dGPU   : nenhuma"
+fi
+
+IG_CONN=""
+NV_CONN=""
+if [ -n "$IG_CARD" ]; then
+    for c in "$IG_CARD"-eDP-*; do
+        [ -e "$c/status" ] && IG_CONN=$c && break
+    done
+fi
+if [ -n "$NV_CARD" ]; then
+    for c in "$NV_CARD"-eDP-*; do
+        [ -e "$c/status" ] && NV_CONN=$c && break
+    done
+fi
+if [ -n "$IG_CONN" ]; then
+    say "  eDP iGPU: $(basename "$IG_CONN") status=$(cat "$IG_CONN/status" 2>/dev/null || echo '?')"
+else
+    say "  eDP iGPU: nenhum"
+fi
+if [ -n "$NV_CONN" ]; then
+    say "  eDP dGPU: $(basename "$NV_CONN") status=$(cat "$NV_CONN/status" 2>/dev/null || echo '?')"
+else
+    say "  eDP dGPU: nenhum"
+fi
+for b in /sys/class/backlight/*; do
+    [ -d "$b" ] || continue
+    say "  backlight: $(basename "$b") brilho=$(cat "$b/brightness" 2>/dev/null || echo '?')/$(cat "$b/max_brightness" 2>/dev/null || echo '?')"
+done
+
+# --- EDID do painel (do conector, nunca do SSDT NvDDS) -------------------
+say "[EDID do painel]"
+EDID=""
+EDID_CONN=""
+MANF=""
+PROD=""
+for c in "$IG_CONN" "$NV_CONN"; do
+    [ -n "$c" ] || continue
+    [ -r "$c/edid" ] || continue
+    n=$(wc -c < "$c/edid" 2>/dev/null || echo 0)
+    [ "${n:-0}" -ge 128 ] 2>/dev/null || continue
+    EDID="$c/edid"
+    EDID_CONN=$c
+    EDID_BYTES=$n
+    break
+done
+if [ -n "$EDID" ]; then
+    HDR=$(od -An -tx1 -N8 "$EDID" 2>/dev/null | tr -d ' \n')
+    SUM=$(od -An -tu1 -N128 "$EDID" 2>/dev/null | awk '{for (i = 1; i <= NF; i++) s += $i} END {printf "%d", s % 256}')
+    set -- $(od -An -tx1 -j8 -N4 "$EDID" 2>/dev/null)
+    if [ "$#" -eq 4 ]; then
+        MANF="0x$2$1"
+        PROD="0x$4$3"
+        MANF_UP=$(printf '%s' "$MANF" | tr 'a-f' 'A-F')
+        PROD_UP=$(printf '%s' "$PROD" | tr 'a-f' 'A-F')
+        say "  origem : $(basename "$EDID_CONN")/edid ($EDID_BYTES bytes)"
+        say "  header : ${HDR:-ilegível} (esperado 00ffffffffffff00)"
+        say "  checksum bloco 1: ${SUM:-?} (esperado 0)"
+        say "  manfId=$MANF_UP productId=$PROD_UP"
+        if [ "$MANF" = "0xe509" ] && [ "$PROD" = "0x0a09" ]; then
+            bad "IDs do painel de referência NvDDS (NE173QH-M-NY3, 09 E5 09 0A) - NÃO usar"
+        fi
+    else
+        say "  não foi possível ler os bytes 8..11 do EDID"
+    fi
+else
+    say "  nenhum EDID legível (>=128 bytes) nos conectores eDP"
+fi
+say "  (azulejo de vídeo: o painel real desta máquina é BOE0B68 / NE156QHM-NY1;"
+say "   nunca substituir pelos IDs de EDB1/EDB2 do SSDT NvDDS)"
+
+# --- driver NVIDIA e módulos ---------------------------------------------
+say "[driver NVIDIA e módulos]"
+if [ -r /proc/driver/nvidia/version ]; then
+    VLINE=$(head -n 1 /proc/driver/nvidia/version 2>/dev/null || true)
+    say "  /proc/driver/nvidia/version: ${VLINE:-ilegível}"
+else
+    say "  /proc/driver/nvidia/version ausente (nvidia.ko não carregado?)"
+fi
+NVIDIA_VER=$(sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' /proc/driver/nvidia/version 2>/dev/null | head -n 1 || true)
+SRC_ABI=""
+if [ -f "$DIR/kernel/asustufmux.c" ]; then
+    SRC_ABI=$(sed -n 's/^#define ASUSTUFMUX_ABI_VERSION "\([^"]*\)".*/\1/p' "$DIR/kernel/asustufmux.c" | head -n 1 || true)
+fi
+say "  ABI transcrita no módulo: ${SRC_ABI:-desconhecida}"
+if [ -n "$NVIDIA_VER" ] && [ -n "$SRC_ABI" ]; then
+    if [ "$NVIDIA_VER" = "$SRC_ABI" ]; then
+        ok "versão do driver casa com a ABI do módulo ($NVIDIA_VER)"
+    else
+        bad "driver $NVIDIA_VER difere da ABI $SRC_ABI (o módulo recusa carregar; force=1 só para diagnóstico)"
+    fi
+fi
+for mod in nvidia nvidia_modeset asustufmux asus_wmi asus_nb_wmi acpi_call; do
+    if grep -q "^$mod " /proc/modules 2>/dev/null; then
+        say "  módulo $mod: carregado"
+    else
+        say "  módulo $mod: não carregado"
+    fi
+done
+if grep -qE ' [tT] nvidia_get_rm_ops([[:space:]]|$)' /proc/kallsyms 2>/dev/null; then
+    ok "nvidia_get_rm_ops exportado"
+else
+    bad "nvidia_get_rm_ops não exportado (driver não é o open kernel module?)"
+fi
+if [ -f "$BIN_KO" ]; then
+    say "  módulo compilado: $BIN_KO"
+elif command -v modinfo >/dev/null 2>&1; then
+    inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1 || true)
+    if [ -n "$inst" ] && [ -f "$inst" ]; then
+        say "  módulo instalado: $inst"
+    else
+        say "  módulo asustufmux: não compilado/instalado"
+    fi
+else
+    say "  módulo asustufmux: não compilado/instalado"
+fi
+if [ -e /proc/asustufmux ]; then
+    say "  /proc/asustufmux: presente (módulo já carregado)"
+else
+    say "  /proc/asustufmux: ausente"
+fi
+
+# --- asus-wmi gpu_mux_mode (informativo; rota com reboot) ----------------
+say "[asus-wmi gpu_mux_mode - rota alternativa que exige reboot]"
+WMI_ATTR=""
+for p in /sys/devices/platform/asus-nb-wmi/gpu_mux_mode /sys/bus/platform/devices/asus-nb-wmi/gpu_mux_mode; do
+    if [ -e "$p" ]; then
+        WMI_ATTR=$p
+        break
+    fi
+done
+if [ -n "$WMI_ATTR" ]; then
+    val=$(cat "$WMI_ATTR" 2>/dev/null || true)
+    say "  atributo: $WMI_ATTR"
+    say "  valor atual: '${val:-ilegível}' (0=dGPU, 1=Optimus; exige reboot)"
+else
+    say "  gpu_mux_mode não encontrado em asus-nb-wmi (driver asus-wmi ausente ou sem o atributo)"
+fi
+
+# --- consulta RM somente leitura (root) ----------------------------------
+say
+say "[estado do mux via RM - somente leitura]"
+if [ "$MODE" = sysfs ]; then
+    note "pulado por --sysfs-only"
+    exit 0
+fi
+if [ "$(id -u)" != 0 ]; then
+    note "consulta ao vivo exige root; execute: sudo sh $0"
+    exit 0
+fi
+
+if grep -q '^asustufmux ' /proc/modules 2>/dev/null || [ -e /proc/asustufmux ]; then
+    ALREADY=1
+    note "asustufmux já carregado; consultando a instância atual (não será descarregado)"
+    if [ ! -w /proc/asustufmux ]; then
+        bad "/proc/asustufmux existe mas não está disponível para escrita"
+        exit 1
+    fi
+else
+    ALREADY=0
+fi
+
+LOAD_KIND=""
+if [ "$ALREADY" = 0 ]; then
+    if [ -f "$BIN_KO" ]; then
+        LOAD_KIND=insmod
+    elif command -v modinfo >/dev/null 2>&1; then
+        inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1 || true)
+        if [ -n "$inst" ] && [ -f "$inst" ]; then
+            LOAD_KIND=modprobe
+        fi
+    fi
+    if [ -z "$LOAD_KIND" ]; then
+        bad "módulo asustufmux não compilado/instalado - rode: make -C $DIR/kernel"
+        exit 1
+    fi
+fi
+
+# Carrega SEM allow_switch (somente leitura).  $1 opcional: force=1.
+load_module() {
+    if [ -n "$MANF" ] && [ -n "$PROD" ]; then
+        set -- "$@" "manfid=$MANF" "productid=$PROD"
+    fi
+    if [ "$LOAD_KIND" = insmod ]; then
+        insmod "$BIN_KO" "$@" 2>/dev/null
+    else
+        modprobe asustufmux "$@" 2>/dev/null
+    fi
+}
+
+if [ "$ALREADY" = 0 ]; then
+    if load_module; then
+        LOADED_BY_STATUS=1
+    elif [ "$FORCE_DIAG" = 1 ]; then
+        note "carregamento normal falhou (provavelmente ABI divergente); tentando force=1 SOMENTE para diagnóstico somente leitura"
+        if load_module force=1; then
+            LOADED_BY_STATUS=1
+            note "force=1 ativo: allow_switch continua 0 e o módulo bloqueia comandos mutantes quando a ABI difere"
+        else
+            bad "não foi possível carregar o módulo; veja: dmesg | grep asustufmux"
+            exit 1
+        fi
+    else
+        bad "não foi possível carregar o módulo em modo somente leitura; veja: dmesg | grep asustufmux"
+        say "        (se a divergência for só de versão do driver, --force-diag permite diagnóstico somente leitura)"
+        exit 1
+    fi
+fi
+
+if ! printf 'status\n' > /proc/asustufmux 2>/dev/null; then
+    bad "escrita de 'status' em /proc/asustufmux falhou"
+    exit 1
+fi
+sleep 1
+
+LOADLINE=$(dmesg 2>/dev/null | grep 'asustufmux: loaded\.' | tail -n 1 || true)
+OUT=$(dmesg 2>/dev/null | grep 'asustufmux:' | awk '/asustufmux: status requested/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}')
+
+if [ "$LOADED_BY_STATUS" = 1 ]; then
+    rmmod asustufmux 2>/dev/null || true
+    LOADED_BY_STATUS=0
+fi
+
+if [ -n "$LOADLINE" ]; then
+    say "  carga: $(printf '%s' "$LOADLINE" | sed 's/^.*asustufmux: *//')"
+fi
+if [ -z "$OUT" ]; then
+    bad "nenhuma saída de status do módulo encontrada no dmesg"
+    exit 1
+fi
+printf '%s\n' "$OUT" | sed 's/^.*asustufmux: */  /'
+say
+say "Lembrete: 'status' é somente leitura e não comprova que a troca ao vivo funcionará."
+say "Para validar completamente: sudo sh \"$DIR/bin/asustuf-mux-preflight\""
+exit 0

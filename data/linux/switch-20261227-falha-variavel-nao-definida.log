@@ -1,0 +1,8 @@
+=== asustuf-mux-switch -> dgpu cmd=dgpu preops=full 2026-12-27T16:28:51-03:00 ===
+cards: igpu=card1 dgpu=card0 painel: card1-eDP-1 + card0-eDP-2
+modargs: manfid=0xe509 productid=0x0b68 allow_switch=1
+antes: card1-eDP-1=connected card0-eDP-2=disconnected
+backlight antes: nvidia_wmi_ec_backlight=50/100
+brilho capturado: 50%
+kwin pid antes: 2088
+asustufmux carregado (allow_switch=1) com o painel ainda aceso

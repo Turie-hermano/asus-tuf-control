@@ -1,10 +1,45 @@
+# Build artifacts (kernel module)
 *.o
 *.ko
 *.mod
 *.mod.c
 *.mod.o
+*.mod.S
 *.symvers
 *.order
-.*.cmd
+*.cmd
 .tmp_versions/
+kernel/Module.symvers
+kernel/nvidia.symvers
+
+# Logs (Linux validation logs are kept below)
 *.log
+!data/linux/*.log
+
+# Local raw evidence (Windows/ACPI/registry/EDID, privacy/licensing/size).
+# Only data/linux/ logs and data/README.md are versioned.
+data/*
+!data/linux/
+!data/README.md
+
+# Local proprietary Armoury Crate copy (~836 MB) — do not redistribute.
+armoury-crate/
+
+# Downloaded Windows tools/archives under tools/
+tools/iasl/
+tools/shellcheck/
+tools/*.zip
+
+# Process/checkpoint notes with local paths/user data
+Ultimo ponto.txt
+REPASSE-WINDOWS.txt
+RELATORIO-ENTREGA-WINDOWS.txt
+
+# Editor/OS junk
+.DS_Store
+Thumbs.db
+*~
+.vscode/
+.idea/
+__pycache__/
+*.pyc

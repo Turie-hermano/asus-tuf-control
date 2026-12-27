@@ -1,0 +1,515 @@
+#!/bin/sh
+# asustuf-mux-preflight - validação somente leitura para a adaptação ASUS TUF
+# do predator-mux.
+#
+# Execute ANTES de qualquer tentativa de troca e depois de atualizar kernel ou
+# driver NVIDIA.  O script apenas lê estado e emite controles RM somente
+# leitura; nunca troca o mux, nunca chama INIT_MUX_DATA, nunca escreve em
+# ACPI/EC/GPIO/MMIO.  A única escrita em ACPI é opcional e usa acpi_call já
+# carregado para ler MXDS(0)/MXDM(0)/MXID(0) (argumento 0 = leitura no ASL).
+#
+# Por que recusar importa: um INIT_MUX_DATA que falhe deixa o estado de mux do
+# GSP travado (GET_DISP_MUX_STATUS retorna NV_ERR_NOT_SUPPORTED em todos os
+# displays) até o próximo reboot; INIT_MUX_DATA também falha sem os ids reais
+# de manufaturador/produto do painel, que são por painel.  Por isso este script
+# recusa em vez de adivinhar.
+#
+# Saída:
+#   0 = PASS (com ou sem avisos): pré-requisitos verificados
+#   1 = RECUSA: alguma checagem falhou; NÃO tente a troca
+#   2 = não foi possível executar (root obrigatório)
+set -u
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BIN_KO="$DIR/kernel/asustufmux.ko"
+FAIL=0
+WARN=0
+LOADED_BY_PREFLIGHT=0
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  [OK]    %s\n' "$*"; }
+note() { printf '  [NOTA]  %s\n' "$*"; }
+bad()  { printf '  [FALHA] %s\n' "$*"; FAIL=$((FAIL + 1)); }
+warn() { printf '  [AVISO] %s\n' "$*"; WARN=$((WARN + 1)); }
+
+has_flag() {
+    case "$1" in
+        *"$2"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+cleanup() {
+    if [ "$LOADED_BY_PREFLIGHT" = 1 ]; then
+        rmmod asustufmux 2>/dev/null || true
+        LOADED_BY_PREFLIGHT=0
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# Lê um método ACPI somente leitura via acpi_call já carregado.  O argumento
+# passado ao método é SEMPRE 0x0 (leitura); nunca 0x01/0x11 (escrita no ASL).
+acpi_read() {
+    printf '%s 0x0' "$1" > /proc/acpi/call 2>/dev/null || return 1
+    tr -d '\000' < /proc/acpi/call 2>/dev/null | tr -d '\r\n' | sed 's/[[:space:]]*$//'
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+fi
+if [ "$#" -gt 0 ]; then
+    say "ERRO: este script não aceita argumentos. Uso: sudo sh $0"
+    exit 2
+fi
+
+say "asustuf-mux preflight (adaptação ASUS TUF do predator-mux - experimental)"
+say "========================================================================"
+
+# --- 1. privilégios -------------------------------------------------------
+say
+say "[1] privilégios"
+if [ "$(id -u)" = 0 ]; then
+    ok "executando como root"
+else
+    say "ERRO: o preflight completo exige root (carrega o módulo em modo somente"
+    say "      leitura para consultar o RM). Use: sudo sh $0"
+    say "      Resumo sem RM: sh \"$DIR/bin/asustuf-mux-status\""
+    exit 2
+fi
+
+# --- 2. máquina (DMI) -----------------------------------------------------
+say
+say "[2] máquina (DMI)"
+VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null || true)
+PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)
+BIOS=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || true)
+say "      vendor : ${VENDOR:-desconhecido}"
+say "      board  : ${BOARD_VENDOR:-desconhecido}"
+say "      modelo : ${PRODUCT:-desconhecido}"
+say "      BIOS   : ${BIOS:-desconhecido}"
+VENDOR_LC=$(printf '%s' "$VENDOR" | tr '[:upper:]' '[:lower:]')
+BOARD_LC=$(printf '%s' "$BOARD_VENDOR" | tr '[:upper:]' '[:lower:]')
+case "$VENDOR_LC" in
+    asus*) ok "DMI de sistema ASUS" ;;
+    *)
+        case "$BOARD_LC" in
+            asus*) ok "DMI de placa ASUS" ;;
+            *) bad "DMI não é ASUS (vendor='${VENDOR:-vazio}', board='${BOARD_VENDOR:-vazio}')" ;;
+        esac
+        ;;
+esac
+
+# --- 3. GPUs e conectores do painel --------------------------------------
+say
+say "[3] GPUs e conectores do painel"
+IG_CARD=""
+NV_CARD=""
+IG_VENDOR=""
+for card in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
+    [ -e "$card/device/vendor" ] || continue
+    v=$(cat "$card/device/vendor" 2>/dev/null || true)
+    case "$v" in
+        0x8086)
+            [ -n "$IG_CARD" ] || { IG_CARD=$card; IG_VENDOR=Intel; }
+            ;;
+        0x1002)
+            [ -n "$IG_CARD" ] || { IG_CARD=$card; IG_VENDOR=AMD; }
+            ;;
+        0x10de)
+            [ -n "$NV_CARD" ] || NV_CARD=$card
+            ;;
+    esac
+done
+if [ -n "$IG_CARD" ]; then
+    ok "iGPU $IG_VENDOR: $(basename "$IG_CARD")"
+else
+    bad "nenhuma iGPU Intel (0x8086) ou AMD (0x1002) encontrada em /sys/class/drm"
+fi
+if [ -n "$NV_CARD" ]; then
+    ok "dGPU NVIDIA: $(basename "$NV_CARD")"
+else
+    bad "nenhuma dGPU NVIDIA (0x10de) encontrada em /sys/class/drm"
+fi
+
+IG_CONN=""
+NV_CONN=""
+if [ -n "$IG_CARD" ]; then
+    for c in "$IG_CARD"-eDP-*; do
+        [ -e "$c/status" ] && IG_CONN=$c && break
+    done
+fi
+if [ -n "$NV_CARD" ]; then
+    for c in "$NV_CARD"-eDP-*; do
+        [ -e "$c/status" ] && NV_CONN=$c && break
+    done
+fi
+if [ -n "$IG_CONN" ] && [ -n "$NV_CONN" ]; then
+    ok "painel exposto como eDP nas duas GPUs: $(basename "$IG_CONN") + $(basename "$NV_CONN")"
+    say "      agora: $(basename "$IG_CONN")=$(cat "$IG_CONN/status" 2>/dev/null || echo '?') $(basename "$NV_CONN")=$(cat "$NV_CONN/status" 2>/dev/null || echo '?')"
+else
+    bad "é preciso conector eDP nas DUAS GPUs (encontrado iGPU='${IG_CONN:-nenhum}' dGPU='${NV_CONN:-nenhum}') - esta máquina não expõe um mux de display"
+fi
+
+# --- 4. identidade EDID do painel ----------------------------------------
+# Lida do conector eDP real (nunca de EDB1/EDB2 do SSDT NvDDS, que contêm o
+# painel de referência NE173QH-M-NY3 com bytes 09 E5 09 0A).
+say
+say "[4] identidade EDID do painel"
+EDID=""
+EDID_CONN=""
+EDID_BYTES=0
+for c in "$IG_CONN" "$NV_CONN"; do
+    [ -n "$c" ] || continue
+    [ -r "$c/edid" ] || continue
+    # Atributos binários de sysfs podem aparecer com tamanho 0 no stat; conte
+    # o que a leitura realmente devolve.
+    n=$(wc -c < "$c/edid" 2>/dev/null || echo 0)
+    [ "${n:-0}" -ge 128 ] 2>/dev/null || continue
+    st=$(cat "$c/status" 2>/dev/null || true)
+    if [ "$st" = connected ]; then
+        EDID="$c/edid"
+        EDID_CONN=$c
+        EDID_BYTES=$n
+        break
+    fi
+    if [ -z "$EDID" ]; then
+        EDID="$c/edid"
+        EDID_CONN=$c
+        EDID_BYTES=$n
+    fi
+done
+
+MANF=""
+PROD=""
+if [ -n "$EDID" ]; then
+    note "lendo EDID de $(basename "$EDID_CONN") ($EDID_BYTES bytes)"
+else
+    bad "nenhum EDID legível (>=128 bytes) nos conectores eDP"
+fi
+
+if [ -n "$EDID" ]; then
+    HDR=$(od -An -tx1 -N8 "$EDID" 2>/dev/null | tr -d ' \n')
+    if [ "$HDR" = "00ffffffffffff00" ]; then
+        ok "cabeçalho EDID válido (00 FF FF FF FF FF FF 00)"
+    else
+        bad "cabeçalho EDID inválido ('${HDR:-vazio}')"
+    fi
+
+    SUM=$(od -An -tu1 -N128 "$EDID" 2>/dev/null | awk '{for (i = 1; i <= NF; i++) s += $i} END {printf "%d", s % 256}')
+    if [ "${SUM:-1}" = 0 ]; then
+        ok "checksum do primeiro bloco de 128 bytes confere (soma mod 256 = 0)"
+    else
+        bad "checksum EDID inválido (soma mod 256 = ${SUM:-?})"
+    fi
+
+    set -- $(od -An -tx1 -j8 -N4 "$EDID" 2>/dev/null)
+    if [ "$#" -eq 4 ]; then
+        MANF="0x$2$1"
+        PROD="0x$4$3"
+        MANF_UP=$(printf '%s' "$MANF" | tr 'a-f' 'A-F')
+        PROD_UP=$(printf '%s' "$PROD" | tr 'a-f' 'A-F')
+        if [ "$MANF" = "0x0000" ] || [ "$PROD" = "0x0000" ]; then
+            bad "IDs EDID zerados (manfId=$MANF_UP productId=$PROD_UP)"
+        else
+            ok "IDs do painel lidos do conector: manfId=$MANF_UP productId=$PROD_UP"
+        fi
+        # Guarda explícita contra os IDs do painel de referência do SSDT NvDDS
+        # (NE173QH-M-NY3, EDB1/EDB2 = 09 E5 09 0A).  Não são os IDs deste painel.
+        if [ "$MANF" = "0xe509" ] && [ "$PROD" = "0x0a09" ]; then
+            bad "EDID traz os IDs do painel de referência NvDDS (NE173QH-M-NY3: 09 E5 09 0A); NÃO usar - o painel real deve ser lido do conector"
+        fi
+    else
+        bad "não foi possível ler os bytes 8..11 do EDID"
+    fi
+fi
+
+# --- 4b. id ACPI do painel ------------------------------------------------
+# O mapa acpiId <-> displayId do RM.  O módulo deriva esse id do próprio
+# namespace ACPI da dGPU (_DOD e, se preciso, _ADR dos filhos).  O sysfs pode
+# não expor filhos só com _ADR; por isso a ausência aqui é NOTA, não falha: a
+# seção 7 confirma o valor derivado pelo módulo (nvds_ok=1, acpiId no dmesg).
+say
+say "[4b] id ACPI do painel"
+NV_ACPI=$(cat "$NV_CARD/device/firmware_node/path" 2>/dev/null || true)
+ACPI_ID=""
+LCD_PATH=""
+if [ -n "$NV_ACPI" ]; then
+    say "      nó ACPI da dGPU: $NV_ACPI"
+    for d in /sys/bus/acpi/devices/*/; do
+        [ -d "$d" ] || continue
+        dp=$(cat "$d/path" 2>/dev/null || true)
+        [ -n "$dp" ] || continue
+        case "$dp" in
+            "$NV_ACPI".*) ;;
+            *) continue ;;
+        esac
+        a=$(cat "$d/adr" 2>/dev/null || true)
+        [ -n "$a" ] || continue
+        av=$(printf '%d' "$a" 2>/dev/null || true)
+        [ -n "$av" ] || continue
+        # bit 31 setado = id de dispositivo de display ACPI, não índice pequeno
+        if [ "$av" -lt 0 ] 2>/dev/null || [ $((av / 2147483648)) -eq 1 ] 2>/dev/null; then
+            ACPI_ID=$a
+            LCD_PATH=$dp
+            say "      $dp _ADR=$a"
+            break
+        fi
+    done
+fi
+if [ -n "$ACPI_ID" ]; then
+    ok "id ACPI do painel $ACPI_ID (bit 31 setado)"
+else
+    note "filho ACPI só com _ADR não aparece em /sys/bus/acpi/devices; o módulo deriva _DOD/_ADR do namespace na seção 7"
+fi
+
+# --- 4c. diagnóstico opcional via acpi_call (se já carregado) ------------
+say
+say "[4c] acpi_call opcional (somente leitura; nunca carrega o módulo)"
+if [ -d /sys/module/acpi_call ] && [ -e /proc/acpi/call ]; then
+    if [ -n "$LCD_PATH" ]; then
+        for m in MXDS MXDM MXID; do
+            res=$(acpi_read "$LCD_PATH.$m") || res=""
+            if [ -n "$res" ]; then
+                note "$LCD_PATH.$m 0x0 -> $res (chamada somente leitura)"
+            else
+                note "$LCD_PATH.$m 0x0 -> sem resposta"
+            fi
+        done
+        note "MXDS(0) no ASL lê \\_SB.GGOV(0x090C0014); MXDM(0) devolve DPMF bruto; MXID(0) devolve MMID[0][2]"
+    else
+        note "acpi_call presente, mas o caminho ACPI do LCD não está visível no sysfs; MXDS/MXDM/MXID(0) não foram chamados"
+    fi
+else
+    note "acpi_call não está carregado (o preflight não carrega módulos); diagnóstico ACPI opcional pulado"
+fi
+
+# --- 5. driver NVIDIA -----------------------------------------------------
+say
+say "[5] driver NVIDIA"
+NVIDIA_VER=""
+if grep -q '^nvidia ' /proc/modules 2>/dev/null; then
+    NVIDIA_VER=$(sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' /proc/driver/nvidia/version 2>/dev/null | head -n 1)
+    ok "nvidia.ko carregado${NVIDIA_VER:+ (versão $NVIDIA_VER)}"
+else
+    bad "nvidia.ko não está carregado"
+fi
+if grep -q '^nvidia_modeset ' /proc/modules 2>/dev/null; then
+    ok "nvidia_modeset carregado"
+else
+    warn "nvidia_modeset não está carregado - a dGPU não conseguirá dirigir o painel assim"
+fi
+if grep -qE ' [tT] nvidia_get_rm_ops([[:space:]]|$)' /proc/kallsyms 2>/dev/null; then
+    ok "nvidia_get_rm_ops exportado (rota RM em privilégio de kernel disponível)"
+else
+    bad "nvidia_get_rm_ops não exportado - este driver não é o open kernel module; o asustufmux não funciona"
+fi
+
+SRC_ABI=""
+if [ -f "$DIR/kernel/asustufmux.c" ]; then
+    SRC_ABI=$(sed -n 's/^#define ASUSTUFMUX_ABI_VERSION "\([^"]*\)".*/\1/p' "$DIR/kernel/asustufmux.c" | head -n 1)
+fi
+if [ -n "$SRC_ABI" ]; then
+    note "ABI transcrita no módulo: $SRC_ABI"
+    if [ -n "$NVIDIA_VER" ]; then
+        if [ "$NVIDIA_VER" = "$SRC_ABI" ]; then
+            ok "versão do driver igual à ABI do módulo ($NVIDIA_VER)"
+        else
+            bad "driver $NVIDIA_VER difere da ABI $SRC_ABI - o módulo recusa carregar; force=1 só permitiria diagnóstico somente leitura, nunca troca"
+        fi
+    else
+        warn "não foi possível ler a versão do driver em /proc/driver/nvidia/version"
+    fi
+else
+    warn "não foi possível ler ASUSTUFMUX_ABI_VERSION de kernel/asustufmux.c (o teste de carregamento na seção 7 dirá se a ABI casa)"
+fi
+
+# --- 6. módulo asustufmux -------------------------------------------------
+say
+say "[6] módulo asustufmux"
+LOAD_KIND=""
+MODFILE=""
+if [ -f "$BIN_KO" ]; then
+    LOAD_KIND=insmod
+    MODFILE=$BIN_KO
+    ok "módulo compilado no checkout: $BIN_KO"
+elif command -v modinfo >/dev/null 2>&1; then
+    inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1)
+    if [ -n "$inst" ] && [ -f "$inst" ]; then
+        LOAD_KIND=modprobe
+        MODFILE=$inst
+        ok "módulo instalado (modprobe): $inst"
+    else
+        bad "asustufmux não compilado/instalado - rode: make -C $DIR/kernel (ou instale via DKMS)"
+    fi
+else
+    bad "asustufmux.ko ausente e modinfo indisponível - rode: make -C $DIR/kernel"
+fi
+
+if [ -n "$MODFILE" ] && command -v modinfo >/dev/null 2>&1; then
+    kv=$(modinfo -F vermagic "$MODFILE" 2>/dev/null | awk '{print $1}')
+    rv=$(uname -r)
+    if [ -z "$kv" ]; then
+        warn "não foi possível ler o vermagic de $MODFILE"
+    elif [ "$kv" = "$rv" ]; then
+        ok "vermagic compatível com o kernel em execução ($rv)"
+    else
+        bad "módulo construído para '$kv' mas o kernel em execução é '$rv' - recompile com: make -C $DIR/kernel"
+    fi
+fi
+
+# --- 7. capacidade de mux ao vivo (controles RM somente leitura) ---------
+say
+say "[7] capacidade de mux ao vivo (controles RM somente leitura)"
+if [ "$FAIL" != 0 ]; then
+    warn "seção 7 pulada porque uma checagem anterior falhou"
+elif [ -z "$LOAD_KIND" ]; then
+    warn "seção 7 pulada porque o módulo não está disponível"
+else
+    if grep -q '^asustufmux ' /proc/modules 2>/dev/null; then
+        note "asustufmux já estava carregado; removendo apenas para o teste somente leitura"
+        if ! rmmod asustufmux 2>/dev/null; then
+            bad "não foi possível remover o asustufmux já carregado"
+        fi
+    fi
+
+    if [ "$FAIL" = 0 ]; then
+        rc=0
+        case "$LOAD_KIND" in
+            insmod)
+                insmod "$BIN_KO" manfid="$MANF" productid="$PROD" 2>/dev/null || rc=$?
+                ;;
+            modprobe)
+                modprobe asustufmux manfid="$MANF" productid="$PROD" 2>/dev/null || rc=$?
+                ;;
+            *)
+                rc=1
+                ;;
+        esac
+        if [ "$rc" != 0 ]; then
+            bad "carregamento somente leitura do asustufmux falhou (veja: dmesg | grep asustufmux)"
+            dmesg 2>/dev/null | grep 'asustufmux:' | tail -n 8 | sed 's/^/          /'
+        else
+            LOADED_BY_PREFLIGHT=1
+            printf 'status\n' > /proc/asustufmux 2>/dev/null || warn "escrita de 'status' em /proc/asustufmux falhou"
+            sleep 1
+            # Não usar `dmesg | tail -n +N`: o ring buffer pode descartar linhas
+            # entre as duas chamadas e deslocar offsets.  Ancore em marcadores
+            # do próprio módulo: a linha de carga (última) e o pedido de status
+            # (tudo depois do último "status requested").
+            LOADLINE=$(dmesg 2>/dev/null | grep 'asustufmux: loaded\.' | tail -n 1 || true)
+            OUT=$(dmesg 2>/dev/null | grep 'asustufmux:' | awk '/asustufmux: status requested/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}')
+            rmmod asustufmux 2>/dev/null || true
+            LOADED_BY_PREFLIGHT=0
+
+            if [ -z "$OUT" ]; then
+                bad "nenhuma saída de status 'asustufmux:' encontrada no dmesg"
+            fi
+
+            if [ -z "$LOADLINE" ]; then
+                bad "marcador 'asustufmux: loaded.' ausente no dmesg"
+            else
+                if has_flag "$LOADLINE" "allow_switch=0"; then
+                    ok "módulo carregou em modo somente leitura (allow_switch=0)"
+                else
+                    warn "módulo carregou sem allow_switch=0 (inesperado no preflight)"
+                fi
+                if has_flag "$LOADLINE" "abi_exact=1"; then
+                    ok "ABI do driver confere com a do módulo"
+                else
+                    bad "ABI do driver difere da do módulo (abi_exact!=1)"
+                fi
+                if has_flag "$LOADLINE" "dmi_asus=1"; then
+                    ok "módulo reconheceu DMI ASUS"
+                else
+                    bad "módulo não reconheceu DMI ASUS"
+                fi
+                if has_flag "$LOADLINE" "nvds_ok=1"; then
+                    ok "NvDDS MXDS/MXDM verificados no namespace ACPI da dGPU"
+                else
+                    bad "NvDDS MXDS/MXDM não verificados no namespace ACPI da dGPU"
+                fi
+                if has_flag "$LOADLINE" "panel_ids=1"; then
+                    ok "IDs EDID do painel aceitos pelo módulo"
+                else
+                    bad "IDs EDID do painel ausentes ou fora de faixa"
+                fi
+            fi
+
+            ACPI_DERIVED=$(printf '%s\n' "$OUT" | sed -n 's/.*acpiId \(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+            # O módulo imprime o acpiId na linha de carga como "acpiid=0x%08x";
+            # o comando status não repete esse campo.  Use a linha de carga
+            # como fallback para não falhar por causa do formato do log.
+            if [ -z "$ACPI_DERIVED" ]; then
+                ACPI_DERIVED=$(printf '%s\n' "$LOADLINE" | sed -n 's/.*acpiid=\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+            fi
+            if [ -n "$ACPI_DERIVED" ]; then
+                # O id é impresso como 0x%08x; bit 31 setado significa primeiro
+                # dígito hexadecimal entre 8 e f.  Evita aritmética com sinal.
+                lead=$(printf '%s' "$ACPI_DERIVED" | cut -c3)
+                case "$lead" in
+                    8|9|a|b|c|d|e|f|A|B|C|D|E|F)
+                        ok "módulo derivou o id ACPI do painel: $ACPI_DERIVED (bit 31 setado)"
+                        ;;
+                    *)
+                        bad "id ACPI derivado pelo módulo não tem bit 31: $ACPI_DERIVED"
+                        ;;
+                esac
+            else
+                bad "módulo não encontrou id ACPI do painel no namespace da dGPU"
+            fi
+
+            MASK=$(printf '%s\n' "$OUT" | sed -n 's/.*muxDisplayMask \(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+            if [ -n "$MASK" ] && [ "$MASK" != "0x00000000" ]; then
+                ok "GPU reporta display com mux: muxDisplayMask=$MASK"
+            else
+                bad "nenhum display com mux reportado (muxDisplayMask=${MASK:-ausente})"
+            fi
+
+            EDP_LINES=$(printf '%s\n' "$OUT" | grep 'EMBEDDED PANEL' | grep 'muxStatus' || true)
+            if [ -z "$EDP_LINES" ]; then
+                bad "nenhum display eDP respondeu GET_MUX_STATUS"
+                printf '%s\n' "$OUT" | grep 'GET_MUX_STATUS' | sed 's/^.*asustufmux: */        /' | head -n 6
+            else
+                if printf '%s\n' "$EDP_LINES" | grep -q 'mode=DYNAMIC(switchable)'; then
+                    ok "display eDP em mode=DYNAMIC(switchable)"
+                    printf '%s\n' "$EDP_LINES" | sed 's/^.*asustufmux: */        /'
+                else
+                    bad "display eDP não está em mode=DYNAMIC(switchable) - troca em tempo de execução indisponível"
+                    printf '%s\n' "$EDP_LINES" | sed 's/^.*asustufmux: */        /'
+                fi
+                if printf '%s\n' "$EDP_LINES" | grep -q '\[NOT in muxDisplayMask\]'; then
+                    bad "display eDP não está em muxDisplayMask"
+                fi
+            fi
+
+            if printf '%s\n' "$OUT" | grep -q 'GET_MUX_STATUS 0x56' && \
+               ! printf '%s\n' "$OUT" | grep -q 'muxStatus'; then
+                bad "GET_MUX_STATUS retorna 0x56 em todos os displays - o estado de mux do GSP pode estar travado; REINICIE antes de qualquer tentativa"
+            fi
+
+            SEL=$(printf '%s\n' "$OUT" | sed -n 's/.*mux display selected: \(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1 || true)
+            if [ -n "$SEL" ]; then
+                ok "display selecionado pelo módulo (eDP + status + máscara): $SEL"
+            else
+                bad "módulo não selecionou nenhum display eDP com mux"
+            fi
+        fi
+    fi
+fi
+
+# --- veredito -------------------------------------------------------------
+say
+say "========================================================================"
+if [ "$FAIL" -gt 0 ]; then
+    say "RECUSA: $FAIL checagem(ns) falharam. NÃO execute a troca ao vivo neste estado."
+    exit 1
+fi
+if [ "$WARN" -gt 0 ]; then
+    say "PASS com $WARN aviso(s). Leia os avisos antes de prosseguir."
+    exit 0
+fi
+say "PASS: pré-requisitos verificados. Isto não comprova que a troca ao vivo funcionará nesta máquina."
+exit 0
