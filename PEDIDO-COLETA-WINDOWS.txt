@@ -1,0 +1,248 @@
+PEDIDO DE COLETA DE DADOS PARA O AGENTE NO WINDOWS
+Projeto: central de controle ASUS para Linux — ASUS TUF Gaming F15 FX507VV (BIOS FX507VV.332)
+Atualizado em: 2026-12-27
+Pasta de destino no Windows: C:\Users\turie\Downloads\asus-tuf-mux\data\windows\
+(se o projeto estiver em outro caminho, usar a raiz do projeto; criar data\windows\ se não existir)
+
+===============================================================================
+1. CONTEXTO E ESCOPO
+===============================================================================
+O lado Linux já tem:
+- MUX dinâmico ao vivo funcionando nas duas direções (iGPU <-> dGPU);
+- asusctl 6.5.0 / asusd / asus-armoury (perfis, fan curves, Aura, bateria, PPT,
+  Dynamic Boost, temp target, panel overdrive, dgpu_disable, gpu_mux_mode);
+- perfis de áudio/microfone no Easy Effects (Dolby-Balanced, Dolby-Detailed,
+  Dolby-Warm + Mic-Noise-Cancellation/DeepFilterNet + Mic-RNNoise; autoload
+  para alto-falantes e microfone interno);
+- correção do wake (override DSDT via acpi_override: _PRW no LID0 e
+  ExclusiveAndWake no touchpad/teclado; testado teclado, power, touchpad e
+  tampa) + hibernação configurada.
+
+Escopo definido (NÃO precisamos do resto):
+- REMOVIDOS: loja, conta, recompensas, feedback, anúncios, AniMe, Slash,
+  XG Mobile, ScreenPad, dispositivos ROG, MyASUS, Update Center oficial.
+- O Update Center será substituído pelos updates do CachyOS (pacman/Flatpak/AUR)
+  e, para BIOS/EC, instruções manuais da ASUS; não precisamos coletar nada do
+  Update Center.
+- Recursos que vamos recriar: dashboard/monitoramento, GPU/MUX (Hybrid/Eco/
+  Ultimate + "Auto Direct" por app), perfis/fan curves/PPT/Dynamic Boost/temp
+  target/panel overdrive, GameVisual (perfis de cor), áudio/microfone, Aura do
+  teclado TUF, bateria, cenários/perfis por app, sistema/wake/diagnóstico.
+
+O que ainda falta e motivou este pedido: principalmente os DADOS do GameVisual
+(perfis de cor/LUT/ICC/registro e limites do modo manual) e material de
+referência da UI/recursos/áudio do Armoury Crate para este modelo.
+
+===============================================================================
+2. REGRAS DE SEGURANÇA E ESCOPO (OBRIGATÓRIO)
+===============================================================================
+- SOMENTE LEITURA no sistema e no hardware.
+- ÚNICA exceção permitida: alternar os modos do GameVisual (apenas cor/tela)
+  para capturar o estado antes/depois, se isso for uma ação de cor e não
+  exigir mudar modo de GPU/MUX/energia. Restaurar o modo original ao final.
+- NÃO alterar:
+  * GPU Mode / MUX / Armoury Crate GPU Power Saving (Eco/Standard/Ultimate/
+    Optimized);
+  * plano de energia, fonte de alimentação, brilho global, resolução, HDR,
+    Night Light ou configurações de GPU;
+  * BIOS, EC, firmware, drivers, boot, serviços, registro (não escrever no
+    registro) ou qualquer configuração do sistema.
+- NÃO instalar/executar instaladores, drivers unsigned, ferramentas de
+  terceiros duvidosas ou scripts de origem desconhecida.
+- NÃO editar kernel/, bin/, docs/, README.md, systemd/ nem o código do projeto.
+- NÃO copiar binários grandes/proprietários (DLLs/EXEs/instaladores); copiar
+  apenas arquivos pequenos de configuração, ICC/ICM, LUTs/texto/JSON quando
+  relevantes e listar os demais com nome/versão/hash.
+- Se algum dado só puder ser obtido com risco, escrita no hardware ou mudança
+  de GPU/MUX/energia, PARE e registre como "não coletado" com o motivo.
+- Não coletar senhas, tokens, chaves de produto, dados de conta ASUS/Windows
+  ou informações pessoais irrelevantes. Exportações de registro devem ser
+  filtradas apenas para as chaves relacionadas a vídeo/cor/ASUS/GameVisual.
+
+===============================================================================
+3. ENTREGÁVEL A — GAMEVISUAL (PRIORIDADE MÁXIMA)
+===============================================================================
+Objetivo: entender e capturar exatamente como o Armoury Crate aplica cada modo
+do GameVisual neste FX507VV, para reproduzirmos no Linux (ICC no KWin, LUT 3D
+ou shader).
+
+A.1. Inventário dos modos disponíveis neste modelo
+- Listar todos os modos que aparecem no GameVisual do Armoury Crate para o
+  painel interno (ex.: Default, Racing, Scenery, RTS/RPG, FPS, Cinema, Eyecare,
+  Vivid, Manual, Black, ou os nomes reais em pt-BR).
+- Para cada modo, salvar nome exibido, ID interno (se houver), descrição/tooltip,
+  se é padrão de fábrica e se está disponível neste modelo.
+- Salvar em data\windows\gamevisual\modes.json.
+
+A.2. Captura antes/depois por modo
+Para cada modo disponível (capturar o estado "antes" no modo original e depois
+de selecionar o modo; restaurar o modo original ao final):
+
+1. Perfis de cor do Windows:
+   - Listar e copiar os arquivos .icc/.icm do painel encontrados em
+     C:\Windows\System32\spool\drivers\color (e em outras pastas de perfis de
+     cor que o Windows usar), com SHA-256 e tamanho.
+   - Exportar as chaves de associação de perfil de cor do Windows:
+     HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM
+     HKCU\Software\Microsoft\Windows NT\CurrentVersion\ICM
+     e chaves equivalentes de ProfileAssociations/Display.
+   - Salvar em data\windows\gamevisual\<modo>\icc\ e registry-icm.reg.
+
+2. Gamma ramp real do display interno (leitura):
+   - Capturar a gamma ramp do DC da tela (GDI GetDeviceGammaRamp, 3 x 256
+     valores uint16) antes e depois de aplicar cada modo. NÃO chamar
+     SetDeviceGammaRamp.
+   - Sugestão de P/Invoke somente leitura em PowerShell/C#:
+       [DllImport("gdi32.dll")] static extern bool GetDeviceGammaRamp(IntPtr hdc, [Out] ushort[] ramp);
+       [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+     (256*3 ushorts; salvar também um hash dos bytes).
+   - Salvar em data\windows\gamevisual\<modo>\gamma-ramp.json (com os valores
+     R/G/B e o SHA-256; incluir o mesmo para o estado original).
+
+3. Registro e arquivos alterados:
+   - Antes e depois de cada modo, comparar/exportar apenas chaves relacionadas
+     a cor/display/GameVisual/Splendid/ASUS/NVIDIA/Intel:
+       HKLM\SOFTWARE\ASUS (subchaves de display/cor/GameVisual/Splendid)
+       HKCU\SOFTWARE\ASUS
+       HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e96e-e325-11ce-bfc1-08002be10318}
+       HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers
+       chaves de cor em HKLM\SOFTWARE\NVIDIA Corporation e HKLM\SOFTWARE\Intel
+     Salvar diffs em data\windows\gamevisual\<modo>\registry-diff.reg (ou JSON
+     com caminho/valor anterior/novo).
+   - Listar arquivos modificados/criados (nome, tamanho, SHA-256, timestamp)
+     em C:\ProgramData\ASUS, C:\Program Files\ASUS, C:\Program Files (x86)\ASUS,
+     %LOCALAPPDATA%\Packages\B9ECED6F.ArmouryCrate_*, %APPDATA%\ASUS e
+     C:\Windows\System32\spool\drivers\color durante a troca de modo.
+     Copiar apenas arquivos pequenos de configuração/ICC/JSON/INI/XML/LUT;
+     para DLLs/EXEs, apenas nome/versão/SHA-256.
+   - Salvar em data\windows\gamevisual\<modo>\files-changed.json.
+
+4. Mecanismo e origem:
+   - Identificar quais serviços/DLLs/APIs o GameVisual usa para aplicar a cor
+     (procure por GameVisual, Splendid, ASUS Display, HWPlugin/SystemFeature,
+     AsIO3, Intel/NVIDIA color API, Windows Color System, WMI/ACPI).
+   - Verificar se a mudança de modo altera: perfil ICC do Windows, gamma ramp,
+     LUT do driver/GPU, chamadas WMI/ACPI/AsIO3 ou apenas estado interno do
+     Armoury Crate. Registrar evidências (nomes de arquivos/chaves/valores).
+   - Se possível, listar os arquivos/recursos do plugin GameVisual e do
+     serviço relacionado (já temos o pacote extraído; não precisa copiar de
+     novo, apenas apontar caminhos/versões relevantes).
+   - Salvar em data\windows\gamevisual\mechanism-analysis.txt.
+
+5. Modo Manual e relatórios de fábrica:
+   - Capturar os controles do modo Manual (nomes, valores mínimos/máximos/padrão
+     e valores atuais): brilho, contraste, saturação, matiz, temperatura de cor,
+     gamma etc., se existirem na UI.
+   - Procurar e copiar relatórios/arquivos de calibração de fábrica do painel
+     (FactoryReport/CalibrationReport ou arquivos em ProgramData/ASUS,
+     %LOCALAPPDATA%, relatórios salvos pelo plugin). Se só existirem como
+     tela, salvar screenshot de referência.
+   - Salvar em data\windows\gamevisual\manual-settings.json e factory-report/.
+
+6. Estado original/restauração:
+   - Registrar qual era o modo GameVisual original no início.
+   - Ao final, restaurar o modo original e confirmar que o perfil/gamma voltou
+     ao estado inicial (comparar hash do gamma ramp/perfil).
+   - Se algum modo não puder ser selecionado sem mexer em GPU Mode/MUX/energia
+     ou exigir reboot, NÃO aplicar; registrar como não coletado.
+
+A.3. Observações importantes do GameVisual
+- Se o Windows tiver HDR, Night Light, calibração de cor do Windows ou
+  ferramenta de nicho/terceiros (ex.: NVIDIA Control Panel) ativos, anotar o
+  estado inicial e não alterá-los; apenas registrar.
+- Se houver apenas um painel interno (eDP), capturar por ele; se houver monitor
+  externo conectado, identificar explicitamente o display interno e não usar o
+  externo para as capturas.
+
+===============================================================================
+4. ENTREGÁVEL B — INVENTÁRIO DE RECURSOS E REFERÊNCIA DE UI (FX507VV)
+===============================================================================
+Somente para as telas que vamos manter (não coletar loja/conta/AniMe/Slash/etc.):
+- Dashboard/Home (visão geral, monitores, temperatura, uso de GPU/CPU)
+- GPU Mode / GPU Power Saving (quais modos existem neste TUF e seus textos)
+- GameVisual
+- Áudio / Dolby / AI Noise Canceling
+- Aura / iluminação do teclado
+- Perfis/Fan/Throttle
+- Bateria / carregamento
+- Sistema / informações do dispositivo
+
+Para cada tela, salvar em data\windows\ui-reference\:
+- screenshot de referência (pt-BR) — apenas referência local de layout/UX, não
+  é para redistribuir nem copiar assets;
+- textos visíveis relevantes (títulos, nomes de modos, descrições/tooltips,
+  opções disponíveis e padrões) em um JSON/texto: ui-texts-ptbr.json.
+Incluir um arquivo data\windows\ui-reference\pages.md listando o que foi
+capturado e quais recursos existem realmente neste modelo.
+NÃO alterar nenhum modo de GPU/MUX/energia ao navegar; apenas abrir as telas.
+
+===============================================================================
+5. ENTREGÁVEL C — ÁUDIO E MICROFONE
+===============================================================================
+Já temos no Linux os presets do Easy Effects:
+  Dolby-Balanced, Dolby-Detailed, Dolby-Warm,
+  Mic-Noise-Cancellation (DeepFilterNet), Mic-RNNoise.
+Verificar no Armoury Crate/Windows deste modelo:
+- Quais modos de áudio do alto-falante e do microfone existem na UI (nomes em
+  pt-BR, descrições, padrões).
+- Se existem presets/perfis adicionais além dos três Dolby já extraídos; se
+  existirem, exportar seus arquivos de configuração/IR/JSON/registro para
+  data\windows\audio\ (sem copiar binários grandes).
+- Quais opções de cancelamento de ruído do microfone existem (ex.: AI Noise
+  Canceling / Two-Way AI Noise Cancel, níveis) e seus padrões.
+- Estado atual das configurações de áudio (sem alterar nada).
+Salvar data\windows\audio\audio-inventory.json e um README com o que foi
+coletado e o que já existia nos presets extraídos.
+
+===============================================================================
+6. ENTREGÁVEL D — SISTEMA/FIRMWARE (REFERÊNCIA, SE FÁCIL)
+===============================================================================
+Salvar em data\windows\system\system-info.json (somente leitura):
+- versão da BIOS (já sabemos: FX507VV.332), versão do EC se acessível,
+  versão do Windows e builds, versão do Armoury Crate/plugins relevantes;
+- versão do driver NVIDIA/Intel e VBIOS (já temos parte em data/nvidia/);
+- caminho/versão do(s) serviço(s) ASUS envolvidos no GameVisual/áudio/Aura.
+Não é necessário repetir dxdiag, nvidia-smi, inventário de drivers, ACPI ou
+registro completo já coletados anteriormente.
+
+===============================================================================
+7. FORMATO, ORGANIZAÇÃO E CRITÉRIOS DE PRONTO
+===============================================================================
+Salvar tudo em:
+  C:\Users\turie\Downloads\asus-tuf-mux\data\windows\
+    README.txt                 (resumo do que foi coletado, ferramentas, data/hora, limitações)
+    manifest.json              (lista de arquivos, tamanho, SHA-256, descrição)
+    gamevisual/
+      modes.json
+      mechanism-analysis.txt
+      manual-settings.json
+      factory-report/
+      <modo>/
+        gamma-ramp.json
+        registry-diff.reg (ou .json)
+        files-changed.json
+        icc/...
+        registry-icm.reg
+        screenshots/ (opcional, referência)
+    ui-reference/
+      pages.md
+      ui-texts-ptbr.json
+      screenshots...
+    audio/
+      audio-inventory.json
+      arquivos adicionais, se houver
+    system/
+      system-info.json
+
+Critérios de pronto:
+- modes.json lista todos os modos GameVisual disponíveis no FX507VV;
+- para cada modo permitido, há gamma-ramp (antes/depois), diff de registro,
+  arquivos alterados e ICC/ICM (se houver);
+- mechanism-analysis.txt diz qual mecanismo foi encontrado (ICC, gamma ramp,
+  LUT, registro, WMI/AsIO3 ou "não identificado") com evidências;
+- modo GameVisual original restaurado;
+- manifest.json com SHA-256 de todos os arquivos salvos;
+- README.txt informa claramente o que não foi possível coletar e por quê.
+
+Ao terminar, NÃO faça commit nem altere código; apenas deixe os arquivos em
+data\windows\ e informe um resumo do que foi entregue.
