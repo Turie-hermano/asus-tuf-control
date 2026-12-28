@@ -73,6 +73,46 @@ Restaura snapshot: para `cardwired`, remove/restaura drop-ins,
 brilho e **perfil de plataforma** (via helper/asusctl e fallback direto no
 sysfs), além de conferir a sessão (KWin vivo, painel iGPU, brilho > 0).
 
+## Resultado do 1º run (2026-12-28, boot `ee5fc261`, log `battery-test-20261228-152739`)
+
+**40 PASS, 3 FAIL, limpeza/restauração OK.** O núcleo do teste passou:
+
+- **Boot Eco na bateria:** `cardwired` ativo em 5,355 s < `plasmalogin` em
+  5,369 s, `Integrated` sem fallback, D3cold imediato, KWin no iGPU/eDP-1,
+  acesso à dGPU negado (`ENOENT` + `nvidia-smi` rc 9), `nvidia-powerd` parado,
+  kernel sem Xid/anomalias críticas.
+- **Política Optimized real:** plano `optimized-battery` (cardwire Integrated +
+  `Quiet`) executado com sucesso; `platform_profile` virou `quiet`,
+  cardwire seguiu Integrated/bloqueado e D3cold voltou.
+- **Bateria:** fonte em bateria confirmada (`Discharging`, 100% → 99%),
+  potência ~23–25 W em D3cold; suspensão RTC acordou, KWin PID preservado,
+  painel/brilho mantidos, D3cold voltou em 18,7 s, ainda em bateria e `quiet`.
+- **Limpeza:** cardwire, drop-ins, serviço, `nvidia-powerd`, brilho e o
+  `platform_profile` (`balanced`) restaurados; sessão intacta.
+
+Falhas do run e leitura:
+
+1. **`battery.consumo_medido` (D3cold em todas=False):** a dGPU saiu de D3cold
+   em `t=10–20 s` (`D0`, pico 48 W) e voltou a D3cold em `t=30 s`, ficando
+   estável no resto (~23–25 W). O evento de `D0` ocorreu ~1 s depois de
+   `policy --execute` (asusd escrevendo perfil Quiet/PPT/armoury; dmesg com
+   `NVRM: nvAssert... PlatformRequestHandler` às 15:29:50). O serviço de
+   usuário `studio-ia-comfy` também reiniciava tentando CUDA, mas seus ciclos
+   seguintes não voltaram a acordar a GPU. O teste agora **estabiliza o
+   D3cold após a política** (2 leituras D3cold separadas por ≥4 s) e registra
+   a transição como achado, medindo o consumo só depois.
+2. **`suspend.sessao_preservada`:** no instante da entrada da suspensão o KWin
+   registrou `Atomic commit failed: EACCESS` e 10 apps Qt criaram placeholder
+   (`There are no outputs`) — o mesmo padrão transitório observado antes com
+   cardwire Integrated; **após o wake** KWin, eDP-1, renderer Intel, kscreen,
+   brilho, bateria e Quiet estavam OK. O teste agora separa avisos do entry
+   dos erros pós-wake (o pós-wake é o critério de sessão preservada; o entry
+   fica registrado como aviso para investigar com calma).
+3. **`battery.estado_final`:** falhou só por herdar os 13 eventos transitórios
+   do journal (KWin EBUSY/EACCESS + placeholders) do boot inteiro; o estado
+   final real era OK. O teste agora avalia erros de journal a partir do
+   pós-wake.
+
 ## Limitações
 
 - A volta para AC não é testada aqui; a ida para bateria é feita fisicamente

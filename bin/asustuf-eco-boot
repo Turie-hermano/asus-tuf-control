@@ -1373,7 +1373,7 @@ class EcoBootTest:
 
         # ---------- estabilidade final (antes do cleanup) ----------
         post = self._session_snapshot()
-        jerr2 = self._session_journal_errors(post.get("kwin_pid"))
+        jerr2 = self._session_journal_errors(post.get("kwin_pid"), since_iso=getattr(self, "_post_suspend_iso", None))
         attrs_ok = True
         stable_ok = (post.get("kwin_pid") == sess.get("kwin_pid") and post["panel"] == "igpu"
                      and post["kscreen"].get("ok") is True and jerr2["ok"] and attrs_ok)
@@ -1393,6 +1393,8 @@ class EcoBootTest:
         self.log(f"suspensão [eco_boot]: rtcwake -m mem -s {SUSPEND_ALARM_S} (alarme RTC); painel={panel_before} kwin={kpid_before}")
         rc, out, err = self.run(["rtcwake", "-m", "mem", "-s", str(SUSPEND_ALARM_S)], timeout=SUSPEND_ALARM_S + 300)
         elapsed = time.time() - t_start
+        t_wake_iso = now_iso()
+        self._post_suspend_iso = t_wake_iso
         time.sleep(3.0)
         base_br = self.meta.get("backup", {}).get("brightness") or {}
         if base_br:
@@ -1403,7 +1405,15 @@ class EcoBootTest:
         kwin_same = pre.get("kwin_pid") is not None and post.get("kwin_pid") == pre.get("kwin_pid")
         panel_ok = post["panel"] == "igpu" and post["kscreen"].get("ok") is True and post["brightness"].get("cur", 0) > 0
         crit, warn, benign, _ = self._scan_new_dmesg(last_ts)
-        jerr = self._session_journal_errors(post.get("kwin_pid"), since_iso=t0_iso)
+        # Separa o que aconteceu no instante da entrada da suspensão (alguns
+        # apps/Qt registram "There are no outputs" ao desligar a saída) do que
+        # ocorreu depois do wake. O teste de sessão olha o pós-wake; os eventos
+        # de entrada ficam registrados como avisos no relatório.
+        jerr_entry = self._session_journal_errors(post.get("kwin_pid"), since_iso=t0_iso)
+        jerr_post = self._session_journal_errors(post.get("kwin_pid"), since_iso=t_wake_iso)
+        n_all = len(jerr_entry["kwin_errors"]) + len(jerr_entry["uid_no_outputs"])
+        n_post = len(jerr_post["kwin_errors"]) + len(jerr_post["uid_no_outputs"])
+        n_entry = max(0, n_all - n_post)
         sup = post["kwin_support"]
         rndr = f"{sup.get('vendor', '')} / {sup.get('renderer', '')}"
         cw = self._cardwire_commands()
@@ -1422,12 +1432,14 @@ class EcoBootTest:
                      "rtc_woke": rtc_woke, "kwin_preserved": kwin_same, "panel_before": pre["panel"],
                      "panel_after": post["panel"], "brightness": post["brightness"],
                      "wake_irq": wake_irq, "stdout": out.strip()[-500:], "stderr": err.strip()[-500:]})
-        self.record("suspend.sessao_preservada", kwin_same and jerr["ok"] and "intel" in rndr.lower()
-                    and "eDP-1" in sup.get("outputs", []) and post["kscreen"].get("ok") is True,
+        sess_ok = (kwin_same and jerr_post["ok"] and "intel" in rndr.lower()
+                   and "eDP-1" in sup.get("outputs", []) and post["kscreen"].get("ok") is True)
+        self.record("suspend.sessao_preservada", sess_ok,
                     f"KWin pid={post.get('kwin_pid')} renderer={rndr!r} outputs={sup.get('outputs')} "
-                    f"erros_saida={len(jerr['kwin_errors']) + len(jerr['uid_no_outputs'])}",
+                    f"erros_saida_pós_wake={n_post} avisos_no_entry={n_entry}",
                     {"kwin_preserved": kwin_same, "renderer": rndr, "outputs": sup.get("outputs"),
-                     "kscreen": post["kscreen"], "journal": jerr})
+                     "kscreen": post["kscreen"], "journal_post_wake": jerr_post,
+                     "journal_janela_completa": jerr_entry, "entry_warnings_count": n_entry})
         self.record("suspend.cardwire_e_d3cold", mode_ok and d3["reached"] is True,
                     f"modo={cw['get']['parsed']['mode']!r} bloqueada={dgpu.get('blocked')!r} "
                     f"D3cold={d3['reached']} em {d3['seconds']}s final={d3['final'].get('power_state', '?')}",

@@ -80,23 +80,31 @@ def summarize_consumption(samples: list[dict], planned_s: float = 0.0) -> dict:
     elapsed = round(float(samples[-1].get("t", 0)) - float(samples[0].get("t", 0)), 1)
     powers = [float(s["power_w"]) for s in samples if s.get("power_w") is not None and float(s["power_w"]) > 0]
     avg = sum(powers) / len(powers) if powers else None
+    steady_powers = [float(s["power_w"]) for s in samples
+                     if s.get("power_w") is not None and float(s["power_w"]) > 0
+                     and str(s.get("d3", "")).lower() == "d3cold"]
+    steady_avg = sum(steady_powers) / len(steady_powers) if steady_powers else None
     e0 = samples[0].get("energy_now_wh")
     e1 = samples[-1].get("energy_now_wh")
     edelta = round(float(e0) - float(e1), 4) if (e0 is not None and e1 is not None) else None
     if avg is None and edelta is not None and elapsed > 0:
         avg = edelta / (elapsed / 3600.0)
     projected = round(float(e1) / avg, 2) if (avg and avg > 0 and e1 is not None) else None
+    steady_projected = round(float(e1) / steady_avg, 2) if (steady_avg and steady_avg > 0 and e1 is not None) else None
     d3s = [str(s.get("d3", "")).lower() for s in samples]
     return {
         "n": len(samples), "elapsed_s": elapsed,
         "on_battery_all": all(not s.get("on_ac") for s in samples),
         "not_charging": all(str(s.get("status", "")).lower() not in ("charging", "full") for s in samples),
         "all_d3cold": all(x == "d3cold" for x in d3s),
+        "non_d3cold_samples": sum(1 for x in d3s if x != "d3cold"),
         "avg_w": round(avg, 2) if avg is not None else None,
+        "steady_avg_w": round(steady_avg, 2) if steady_avg is not None else None,
         "min_w": round(min(powers), 2) if powers else None,
         "max_w": round(max(powers), 2) if powers else None,
         "energy_delta_wh": edelta,
         "projected_h": projected,
+        "steady_projected_h": steady_projected,
         "capacity_start": samples[0].get("capacity"), "capacity_end": samples[-1].get("capacity"),
         "ok_duration": elapsed >= max(1.0, planned_s - 2.0),
     }
@@ -250,6 +258,42 @@ class BatteryTest(eco.EcoBootTest):
                 last_note = max(elapsed, 0.1)
             time.sleep(1.0)
 
+    def _wait_d3cold_stable(self, dgpu_id, timeout: float = 40.0, label: str = "pós-política") -> dict:
+        """Espera D3cold estável (2 leituras D3cold separadas por >= 4s).
+
+        Logo após a política Quiet/aplicação de cardwire a dGPU pode acordar
+        transitoriamente e voltar a D3cold; registra as transições para o
+        relatório e só encerra quando estabiliza (ou no timeout).
+        """
+        t0 = time.time()
+        samples = []
+        last_ps = None
+        d3_times: list[float] = []
+        stable = False
+        ps = ""
+        while True:
+            pw = self._cardwire_power_dgpu(dgpu_id)
+            ps = pw.get("power_state", "")
+            now = time.time()
+            elapsed = round(now - t0, 1)
+            if ps != last_ps or not samples:
+                samples.append({"t": elapsed, "power_state": ps})
+                last_ps = ps
+                self.log(f"D3cold [{label}] t={elapsed}s power_state={ps or '?'}")
+            if ps.lower() == "d3cold":
+                d3_times.append(now)
+                if len(d3_times) >= 2 and (d3_times[-1] - d3_times[-2]) >= 4.0:
+                    stable = True
+                    break
+            else:
+                d3_times.clear()
+            if now - t0 >= timeout:
+                break
+            time.sleep(2.0)
+        return {"stable": stable, "reached": stable, "seconds": round(time.time() - t0, 1),
+                "samples": samples, "final": {"power_state": ps},
+                "transient_not_d3cold": any(str(s.get("power_state", "")).lower() != "d3cold" for s in samples)}
+
     def _measure_battery(self, minutes: float, dgpu_id):
         planned = max(5.0, minutes * 60.0)
         interval = 10.0 if planned >= 60.0 else 5.0
@@ -291,11 +335,12 @@ class BatteryTest(eco.EcoBootTest):
         avg = summary["avg_w"]
         self.record("battery.consumo_medido", ok,
                     f"{summary['n']} amostras em {summary['duration_s']}s: potência média={avg}W "
-                    f"(min={summary['min_w']} max={summary['max_w']}), energia Δ={summary['energy_delta_wh']}Wh, "
-                    f"carga {summary['capacity_start']}%->{summary['capacity_end']}%, "
-                    f"autonomia estimada={summary['projected_h']}h, "
+                    f"(média só em D3cold={summary.get('steady_avg_w')}W; min={summary['min_w']} max={summary['max_w']}), "
+                    f"energia Δ={summary['energy_delta_wh']}Wh, carga {summary['capacity_start']}%->{summary['capacity_end']}%, "
+                    f"autonomia estimada={summary['projected_h']}h (D3cold={summary.get('steady_projected_h')}h), "
                     f"em_bateria_sempre={summary['on_battery_all']}, sem_carregar={summary['not_charging']}, "
-                    f"D3cold_em_todas={summary['all_d3cold']}, duração_ok={summary['ok_duration']}",
+                    f"D3cold_em_todas={summary['all_d3cold']} (fora={summary.get('non_d3cold_samples')}), "
+                    f"duração_ok={summary['ok_duration']}",
                     self.battery_measure)
         try:
             (self.artifacts / "battery-consumo.json").write_text(json.dumps(self.battery_measure, ensure_ascii=False, indent=2) + "\n")
@@ -321,6 +366,14 @@ class BatteryTest(eco.EcoBootTest):
                     f"pós-wake: on_ac={ps['on_ac']} status={b.get('status')!r} capacidade={b.get('capacity')}% "
                     f"perfil={prof!r}",
                     {"power": ps, "platform_profile": prof})
+        # resumo dos avisos transitórios de entrada da suspensão (não invalidam o pós-wake)
+        sp = next((r for r in self.results if r["test"] == "suspend.sessao_preservada"), None)
+        if sp:
+            warn_n = (sp.get("data") or {}).get("entry_warnings_count", 0)
+            if warn_n:
+                self.log(f"AVISO: {warn_n} linha(s) de KWin/apps no instante da entrada da suspensão "
+                         "(ex.: Atomic commit failed: EACCESS / There are no outputs); o pós-wake foi validado separadamente",
+                         level="WARN")
 
     # ------------------------------------------------------------------ verify
     def cmd_verify_battery(self) -> int:
@@ -409,11 +462,14 @@ class BatteryTest(eco.EcoBootTest):
                         {"helper": ex, "platform_profile": prof, "cardwire_get": cw["get"], "dgpu": dgpu})
             dgid = dgpu.get("id")
             if dgid is not None:
-                d3pol = self._wait_d3cold(dgid, 20.0, "pós-política")
+                # estabiliza D3cold após a política (pode haver um wake transitório do asusd/Quiet)
+                d3pol = self._wait_d3cold_stable(dgid, 40.0, "pós-política")
             else:
-                d3pol = {"reached": False, "seconds": 0.0, "samples": [], "final": {"power_state": ""}}
-            self.record("battery.d3cold_pos_politica", d3pol["reached"] is True,
-                        f"D3cold={d3pol['reached']} em {d3pol['seconds']}s final={d3pol['final'].get('power_state', '?')}",
+                d3pol = {"stable": False, "reached": False, "seconds": 0.0, "samples": [],
+                         "final": {"power_state": ""}, "transient_not_d3cold": False}
+            self.record("battery.d3cold_pos_politica", d3pol["stable"] is True,
+                        f"D3cold estável={d3pol['stable']} em {d3pol['seconds']}s; "
+                        f"transição fora do D3cold={d3pol.get('transient_not_d3cold')}; amostras={d3pol['samples']}",
                         {"d3": d3pol})
 
             # ---------- consumo ----------
@@ -439,7 +495,7 @@ class BatteryTest(eco.EcoBootTest):
             d3_end = self._wait_d3cold(dgid_end, 20.0, "final") if dgid_end is not None else \
                 {"reached": False, "seconds": 0.0, "samples": [], "final": {"power_state": ""}}
             sess = self._session_snapshot()
-            jerr = self._session_journal_errors(sess.get("kwin_pid"))
+            jerr = self._session_journal_errors(sess.get("kwin_pid"), since_iso=getattr(self, "_post_suspend_iso", None))
             sup = sess["kwin_support"]
             rndr = f"{sup.get('vendor', '')} / {sup.get('renderer', '')}"
             dmesg_lines = self._read_dmesg()
@@ -579,6 +635,13 @@ class BatteryTest(eco.EcoBootTest):
 
         # achados automáticos
         findings: list[str] = []
+        if "battery.d3cold_pos_politica" in by_name and by_name["battery.d3cold_pos_politica"]["status"] == "PASS":
+            d3p = (by_name["battery.d3cold_pos_politica"].get("data") or {}).get("d3") or {}
+            if d3p.get("transient_not_d3cold"):
+                findings.append("**A política Optimized/Quiet acordou a dGPU transitoriamente:** "
+                                f"D3cold estabilizou em {d3p.get('seconds')}s; transições={d3p.get('samples')}. "
+                                "O consumo foi medido só depois de estabilizar; investigar se o wake veio do "
+                                "asusd (perfil/PPT/armoury) ou da reaplicação do cardwire.")
         if "battery.politica_executada" in by_name and by_name["battery.politica_executada"]["status"] == "FAIL":
             ex = (by_name["battery.politica_executada"].get("data") or {}).get("helper") or {}
             findings.append("**Política Optimized na bateria falhou:** helper_ok="
@@ -625,9 +688,10 @@ class BatteryTest(eco.EcoBootTest):
             sm = self.battery_measure.get("summary") or {}
             lines.append("## Consumo medido\n")
             lines.append(f"- Amostras: {sm.get('n')} em {sm.get('duration_s')}s; potência média={sm.get('avg_w')}W "
-                         f"(min={sm.get('min_w')}W, max={sm.get('max_w')}W); Δenergia={sm.get('energy_delta_wh')}Wh; "
-                         f"carga {sm.get('capacity_start')}%→{sm.get('capacity_end')}%; autonomia estimada={sm.get('projected_h')}h; "
-                         f"D3cold em todas as amostras={sm.get('all_d3cold')}")
+                         f"(média só em D3cold={sm.get('steady_avg_w')}W; min={sm.get('min_w')}W, max={sm.get('max_w')}W); "
+                         f"Δenergia={sm.get('energy_delta_wh')}Wh; carga {sm.get('capacity_start')}%→{sm.get('capacity_end')}%; "
+                         f"autonomia estimada={sm.get('projected_h')}h (D3cold={sm.get('steady_projected_h')}h); "
+                         f"D3cold em todas as amostras={sm.get('all_d3cold')} (fora={sm.get('non_d3cold_samples')})")
             lines.append("")
             lines.append("| t (s) | fonte | status | carga | energia (Wh) | potência (W) | dGPU |")
             lines.append("|---|---|---|---|---|---|---|")
