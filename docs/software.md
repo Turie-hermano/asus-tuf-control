@@ -140,6 +140,13 @@ cardwire precisa estar em `Integrated` antes do login/boot (modo persistido)
 ou usar `dgpu_disable=1` + reboot. O relatório do laboratório lista os
 processos seguradores a partir do `lsof`.
 
+O teste `bin/asustuf-eco-boot` valida esse caminho de boot: cria drop-ins
+temporários de systemd para o `cardwired` iniciar antes do display manager
+(`Before=` no `cardwired`, `Wants=`/`After=` no display manager), persiste o
+modo `Integrated` em `mode.json`, reinicia, confere D3cold e a sessão no iGPU,
+e restaura snapshot/serviço/drop-ins ao final. Detalhes em
+[eco-boot.md](eco-boot.md).
+
 ## Áudio
 
 O daemon lista os presets instalados no Easy Effects 8.3.3 Flatpak

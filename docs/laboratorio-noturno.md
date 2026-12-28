@@ -301,6 +301,10 @@ retorno dGPU→iGPU do MUX1 funcionou (janela 1,32 s).
   rodando. O modo Eco precisa ser aplicado antes do login/boot, ou trocado por
   `dgpu_disable` + reboot; a política precisa ser revista antes de prometer
   D3cold no perfil bateria.
+- **Próximo teste:** `bin/asustuf-eco-boot` (ver [eco-boot.md](eco-boot.md))
+  arma o `cardwired` em Integrated antes do display manager e reinicia para
+  validar D3cold e a sessão no iGPU sem os delays longos, com restauração
+  completa ao final. Depois dele vem o teste em bateria (troca AC↔bateria).
 
 ## Limitações
 
@@ -323,7 +327,9 @@ retorno dGPU→iGPU do MUX1 funcionou (janela 1,32 s).
   = OS Reboot), e o hotplug dos ciclos 2 e 3 gerou **Xid 13** no
   `kwin_wayland` (recuperado, sem perda de saída). Ver a seção
   “Resultado do 2º run” acima. Para o próximo teste, separe MUX e suspensão em
-  boots distintos.
+  boots distintos. O teste dedicado `bin/asustuf-eco-boot` cobre o Eco no boot
+  (cardwire antes do display manager) e está documentado em
+  [eco-boot.md](eco-boot.md).
 
 ## Como interpretar o resultado
 

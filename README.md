@@ -114,8 +114,9 @@ simulada e saúde contínua. As esperas são de **~10 min** (9–11 min, nunca m
 de 11 min); com `--hours 4` termina em ~4 h, com `--hours 8` o restante é soak
 final. Relatório parcial é reescrito a cada fase. Não altera configuração
 permanente e restaura tudo no fim. Logs e relatório:
-`/var/log/asustuf-lab/latest/report.md`. Veja
-2º run: MUX 3 ciclos + GameVisual dGPU/iGPU passaram; D3cold nunca foi
+`/var/log/asustuf-lab/latest/report.md`.
+
+No 2º run: MUX 3 ciclos + GameVisual dGPU/iGPU passaram; D3cold nunca foi
 atingido com cardwire Integrated a quente (KWin/Xwayland/RDD mantêm a dGPU
 aberta em D0 — `lsof` em artifacts); Xid 13 do KWin no hotplug dos ciclos 2/3;
 Xid 31/154 em suspensão Hybrid após 2 ciclos de MUX (agora anomalia crítica
@@ -126,6 +127,24 @@ diagnóstico dos runs 1 e 2) e [docs/software.md](docs/software.md).
 > O laboratório **não** testa a transição física AC↔bateria (exige desligar o
 > carregador) nem injeta falha artificial no RM do MUX; esses pontos estão
 > documentados no relatório.
+
+### Teste de Eco no boot (rápido, sem delays longos)
+
+Para validar o Eco real (cardwire Integrated **antes** do display manager/KWin
+→ D3cold no boot), use o teste dedicado:
+
+```bash
+./bin/asustuf-eco-boot            # 1) arma (snapshot + drop-ins + cardwire Integrated) e pede reboot
+./bin/asustuf-eco-boot --reboot   # igual, reiniciando automaticamente
+# depois do login no KDE:
+./bin/asustuf-eco-boot            # 2) verifica D3cold/sessão/ordem de boot, restaura e gera relatório
+```
+
+Ele não tem as esperas de ~10 min do laboratório noturno, restaura todo o
+estado anterior ao final (inclusive em falha) e aceita `--with-suspend` para
+incluir um ciclo `rtcwake` de 30 s, `--abort` e `--status`. Relatórios em
+`/var/log/asustuf-lab/eco-boot-latest/report.md`. Detalhes em
+[docs/eco-boot.md](docs/eco-boot.md).
 
 ## Requisitos
 
@@ -241,6 +260,7 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `bin/asustuf-gamevisual`: GameVisual (KWin ICC/vcgt + KMS) em Python.
 - `bin/asustuf-build-*`, `bin/asustuf-control`: build local e launcher da UI/daemon.
 - `bin/asustuf-night-run`, `bin/asustuf-night-lab`: laboratório noturno e entrada única.
+- `bin/asustuf-eco-boot`: teste rápido de Eco no boot (cardwire Integrated antes do display manager; D3cold/sessão/restauração).
 - `tools/`: `drm-lut.c` (leitura do GAMMA_LUT), `mk-icc.c` (ICC sRGB + vcgt),
   `extract-gamevisual-luts.py` e o coletor Windows.
 - `gamevisual/`: `index.json` e `profiles/*.json` (10 perfis 3×256 com SHA-256;
@@ -248,8 +268,9 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `daemon/`: `asustufd` (D-Bus de sessão) e `asustuf-helper` (root), em Rust.
 - `ui/`: UI `TUF Control` em Qt6/QML + Kirigami (código próprio).
 - `systemd/`, `packaging/`: unidade de usuário e esqueleto de pacote Arch/CachyOS.
-- `docs/`: arquitetura do MUX, validação, recuperação, software e laboratório noturno
-  ([software.md](docs/software.md), [laboratorio-noturno.md](docs/laboratorio-noturno.md)).
+- `docs/`: arquitetura do MUX, validação, recuperação, software, laboratório noturno
+  e teste de Eco no boot ([software.md](docs/software.md),
+  [laboratorio-noturno.md](docs/laboratorio-noturno.md), [eco-boot.md](docs/eco-boot.md)).
 - `data/linux/`: logs de validação no Linux (versionados). Ver
   [data/README.md](data/README.md); a coleta bruta Windows/ACPI/registro fica
   local e fora do git por privacidade, tamanho e licenciamento.
