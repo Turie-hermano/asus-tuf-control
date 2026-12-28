@@ -89,6 +89,20 @@ GameVisual pela linha de comando (não precisa root):
 ./build/drm-lut                           # lê o GAMMA_LUT atual do CRTC eDP
 ```
 
+Brilho por modo do MUX (dois níveis, como no Windows; estado em
+`/var/lib/asustuf-mux/brightness.json`):
+
+```bash
+./bin/asustuf-brightness status
+./bin/asustuf-brightness current
+sudo ./bin/asustuf-brightness set dgpu 80 --apply   # via helper: asustuf-helper brightness set dgpu 80 --apply
+./bin/asustuf-brightness --self-test
+```
+
+O `asustuf-mux-switch` usa essa ferramenta para guardar o brilho do modo de
+origem e aplicar o último valor salvo do modo de destino; veja
+[docs/brilho-por-modo.md](docs/brilho-por-modo.md).
+
 Laboratório noturno (uma noite inteira, com root apenas dentro do script):
 
 ```bash
@@ -277,6 +291,7 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `bin/asustuf-gamevisual`: GameVisual (KWin ICC/vcgt + KMS) em Python.
 - `bin/asustuf-build-*`, `bin/asustuf-control`: build local e launcher da UI/daemon.
 - `bin/asustuf-night-run`, `bin/asustuf-night-lab`: laboratório noturno e entrada única.
+- `bin/asustuf-brightness`: brilho por modo do MUX (dois níveis iGPU/dGPU; usado pelo `asustuf-mux-switch`, helper e daemon).
 - `bin/asustuf-eco-boot`: teste rápido de Eco no boot (cardwire Integrated antes do display manager; D3cold/sessão/restauração).
 - `bin/asustuf-battery-test`: teste real na bateria (Eco no boot + política Optimized + consumo + suspensão + restauração do perfil).
 - `tools/`: `drm-lut.c` (leitura do GAMMA_LUT), `mk-icc.c` (ICC sRGB + vcgt),

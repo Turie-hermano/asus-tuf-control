@@ -107,6 +107,8 @@ Uso: `asustuf-helper [--root DIR] <comando>`; saída sempre JSON.
   recusado se o painel estiver no MUX dGPU; o helper nunca escreve
   `dgpu_disable`/`gpu_mux_mode` do firmware;
 - `profile get|set <Quiet|Balanced|Performance>` — via asusd (`asusctl`);
+- `brightness status|record <igpu|dgpu>|set <igpu|dgpu> <pct> [--apply]|apply <pct>`
+  — brilho por modo do MUX (dois níveis; ver [brilho-por-modo.md](brilho-por-modo.md));
 - `policy (--dry-run|--execute) [--simulate-ac auto|1|0]` — política Optimized:
   AC → cardwire Hybrid + perfil Performance; bateria → painel iGPU (MUX ao vivo
   se necessário) + cardwire Integrated (bloqueio eBPF) + perfil Quiet. O PPD não

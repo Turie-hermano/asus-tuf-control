@@ -2367,12 +2367,16 @@ def run_self_test() -> int:
         check(f"sh -n {sh}", p.returncode == 0, p.stderr.strip())
     # python syntax
     p = subprocess.run([sys.executable, "-m", "py_compile", str(ROOT / "bin/asustuf-gamevisual"),
+                        str(ROOT / "bin/asustuf-brightness"),
                         str(ROOT / "bin/asustuf-eco-boot"), str(ROOT / "bin/asustuf-battery-test"),
                         str(Path(__file__).resolve())],
                        capture_output=True, text=True)
-    check("py_compile asustuf-gamevisual, eco-boot, battery-test e night-lab", p.returncode == 0, p.stderr.strip()[:200])
-    check("bin/asustuf-eco-boot e bin/asustuf-battery-test presentes e executáveis",
-          os.access(ROOT / "bin/asustuf-eco-boot", os.X_OK) and os.access(ROOT / "bin/asustuf-battery-test", os.X_OK))
+    check("py_compile asustuf-gamevisual, brightness, eco-boot, battery-test e night-lab", p.returncode == 0, p.stderr.strip()[:200])
+    check("bin/asustuf-eco-boot, asustuf-battery-test e asustuf-brightness presentes e executáveis",
+          os.access(ROOT / "bin/asustuf-eco-boot", os.X_OK) and os.access(ROOT / "bin/asustuf-battery-test", os.X_OK)
+          and os.access(ROOT / "bin/asustuf-brightness", os.X_OK))
+    p = subprocess.run([str(ROOT / "bin/asustuf-brightness"), "--self-test"], capture_output=True, text=True, timeout=30)
+    check("asustuf-brightness --self-test", p.returncode == 0, (p.stdout or p.stderr).strip().splitlines()[-1][:160] if (p.stdout or p.stderr).strip() else "")
     print(f"\nSELF-TEST: {len(passes)} PASS, {len(fails)} FAIL")
     return 0 if not fails else 1
 

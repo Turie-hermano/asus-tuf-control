@@ -446,6 +446,25 @@ pub fn cardwire_state() -> Value {
     })
 }
 
+pub fn brightness_state(root: &Path) -> Value {
+    let script = root.join("bin/asustuf-brightness");
+    if !script.is_file() {
+        return json!({"ok": false, "error": format!("script ausente: {}", script.display())});
+    }
+    let (rc, out, err) = cmd_output(script.to_str().unwrap_or(""), &["status", "--json"]);
+    match serde_json::from_str::<Value>(&out) {
+        Ok(mut v) => {
+            if rc != 0 {
+                v["ok"] = Value::Bool(false);
+                v["stderr"] = Value::String(err.trim().to_string());
+            }
+            v
+        }
+        Err(e) => json!({"ok": false, "rc": rc, "error": format!("saida invalida: {e}"),
+                         "stdout": out.trim(), "stderr": err.trim()}),
+    }
+}
+
 pub fn gamevisual_modes(root: &Path) -> Value {
     let path = root.join("gamevisual/index.json");
     match fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -779,6 +798,7 @@ pub fn status_snapshot(root: &Path, read_running_dsdt: bool) -> Value {
             "platform_profile_choices": read_trim("/sys/firmware/acpi/platform_profile_choices"),
         },
         "cardwire": cardwire_state(),
+        "brightness": brightness_state(root),
         "gamevisual": gamevisual_status(root),
         "audio": audio,
         "wake": wake_checks(read_running_dsdt),

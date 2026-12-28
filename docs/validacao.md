@@ -167,8 +167,9 @@ retorno isolado.
   `asus-armoury` exige reboot e não foi testada aqui.
 - **systemd unit**: criada e revisada estaticamente; os testes bem-sucedidos
   usaram `systemd-run --scope`, não a unidade instalada.
-- **Backlight**: o brilho foi preservado em 50% no `nvidia_wmi_ec_backlight` nas
-  duas direções.
+- **Backlight:** o percentual de brilho é preservado por modo do MUX (dois
+  níveis `igpu`/`dgpu`, como no Windows; `bin/asustuf-brightness`), tanto na
+  ida quanto na volta.
 - **Sessão/renderização**: a troca de MUX não necessariamente move a composição
   do desktop para a dGPU; jogos em tela cheia no dGPU tendem a ser o caso de
   ganho direto. Não foram feitos benchmarks de FPS/latência.

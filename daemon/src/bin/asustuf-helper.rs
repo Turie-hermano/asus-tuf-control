@@ -113,6 +113,62 @@ fn mux_switch(root: &Path, target: &str) -> Value {
     })
 }
 
+fn brightness_tool(root: &Path, args: &[&str]) -> Value {
+    let script = root.join("bin/asustuf-brightness");
+    if !script.is_file() {
+        return json!({"ok": false, "error": format!("script ausente: {}", script.display())});
+    }
+    let (rc, out, err) = cmd_output(script.to_str().unwrap_or(""), args);
+    match serde_json::from_str::<Value>(&out) {
+        Ok(mut v) => {
+            if rc != 0 {
+                v["ok"] = Value::Bool(false);
+                v["stderr"] = Value::String(err.trim().to_string());
+            }
+            v
+        }
+        Err(e) => json!({"ok": false, "rc": rc, "error": format!("saida invalida: {e}"),
+                         "stdout": out.trim(), "stderr": err.trim()}),
+    }
+}
+
+fn brightness_cmd(root: &Path, rest: &[&str]) -> Value {
+    let tool = root.join("bin/asustuf-brightness");
+    if !tool.is_file() {
+        return json!({"ok": false, "error": format!("script ausente: {}", tool.display())});
+    }
+    match rest.first().copied() {
+        Some("status") | None => brightness_tool(root, &["status", "--json"]),
+        Some("record") => {
+            if let Err(e) = need_root("brightness record") {
+                return e;
+            }
+            let mode = rest.get(1).copied().unwrap_or("");
+            brightness_tool(root, &["record", mode, "--json"])
+        }
+        Some("apply") => {
+            if let Err(e) = need_root("brightness apply") {
+                return e;
+            }
+            let pct = rest.get(1).copied().unwrap_or("");
+            brightness_tool(root, &["apply", pct, "--json"])
+        }
+        Some("set") => {
+            if let Err(e) = need_root("brightness set") {
+                return e;
+            }
+            let mode = rest.get(1).copied().unwrap_or("");
+            let pct = rest.get(2).copied().unwrap_or("");
+            let mut args = vec!["set", mode, pct, "--json"];
+            if rest.iter().any(|a| *a == "--apply") {
+                args.push("--apply");
+            }
+            brightness_tool(root, &args)
+        }
+        _ => json!({"ok": false, "error": "uso: brightness status|record <igpu|dgpu>|set <igpu|dgpu> <pct> [--apply]|apply <pct>"}),
+    }
+}
+
 fn cardwire_start() -> Value {
     let before = systemd_active("cardwired");
     if before != "active" {
@@ -403,6 +459,7 @@ fn main() {
             }
             _ => json!({"ok": false, "error": "uso: mux preflight|status|switch <dgpu|igpu>"}),
         },
+        "brightness" => brightness_cmd(&root, &rest),
         "cardwire" => match rest.first().copied() {
             Some("status") => json!({"ok": true, "state": cardwire_state(), "panel_mux": panel_mux_state()}),
             Some("start") => {
@@ -457,7 +514,7 @@ fn main() {
         _ => json!({
             "ok": false,
             "error": "comando desconhecido",
-            "usage": "asustuf-helper [--root DIR] status|selftest|wake-check|mux ...|cardwire ...|policy ...",
+            "usage": "asustuf-helper [--root DIR] status|selftest|wake-check|mux ...|brightness ...|cardwire ...|policy ...",
         }),
     };
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));

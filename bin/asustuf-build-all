@@ -36,7 +36,7 @@ for f in bin/asustuf-build-tools bin/asustuf-build-ui bin/asustuf-build-all bin/
         *.py) python3 -m py_compile "$f" ;;
     esac
 done
-python3 -m py_compile bin/asustuf-gamevisual bin/asustuf-night-lab tools/extract-gamevisual-luts.py
+python3 -m py_compile bin/asustuf-gamevisual bin/asustuf-brightness bin/asustuf-eco-boot bin/asustuf-battery-test bin/asustuf-night-lab tools/extract-gamevisual-luts.py
 sh -n bin/asustuf-build-tools
 sh -n bin/asustuf-build-ui
 sh -n bin/asustuf-build-all

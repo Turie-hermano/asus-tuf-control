@@ -19,7 +19,8 @@ segue o caminho do predator-mux:
 3. o script libera o connector no GPU de origem, aciona o RM, força detecção do
    connector no GPU de destino e dispara udev `change` para o KWin reprovar o
    output;
-4. o brilho é preservado por percentual entre os backlights disponíveis.
+4. o brilho é preservado **por modo do MUX** (`igpu`/`dgpu`), com dois níveis
+   salvos em `/var/lib/asustuf-mux/brightness.json` (como no Windows).
 
 ## Componentes
 
@@ -74,9 +75,12 @@ MUX; carrega o módulo somente sem `allow_switch`.
 - No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
 - Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
   os IDs de referência NvDDS.
-- Captura o percentual de brilho antes da janela escura; depois aplica em todos
-  os backlights graváveis. Isso foi adaptado porque no FX507VV só há
-  `nvidia_wmi_ec_backlight` (não há `intel_backlight` no estado Hybrid).
+- `bin/asustuf-mux-switch` guarda o brilho atual no modo de origem (`igpu` ou
+  `dgpu`) e aplica o último brilho salvo do modo de destino usando
+  `bin/asustuf-brightness` (dois níveis por modo, como no Windows). O valor
+  bruto lido do EC logo após a troca, antes de reaplicar, fica no log para
+  diagnosticar se o firmware já restaura o estado de cada modo. Estado em
+  `/var/lib/asustuf-mux/brightness.json`.
 - Carrega o módulo com `allow_switch=1` e os IDs do painel; libera o connector
   de origem, aciona o RM, pede detecção no destino e dispara udev `change`.
 - Verifica se o connector de destino conectou; em falha tenta reversão pelo RM
@@ -114,4 +118,6 @@ detach) e define `TimeoutStartSec=300`. Não é habilitada no boot.
   preflight com falha ou display sem `DYNAMIC`.
 - Sem fallback especulativo de ACPI; recuperação documentada em
   `docs/recuperacao.md`.
-- Backlight tratado por percentual e descoberto dinamicamente.
+- Backlight tratado por percentual e descoberto dinamicamente; a troca ao vivo
+  mantém dois brilhos (um por modo do MUX), reproduzindo o comportamento do
+  Windows (`bin/asustuf-brightness`, estado em `/var/lib/asustuf-mux/brightness.json`).

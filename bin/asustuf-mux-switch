@@ -12,7 +12,9 @@
 #      RUN_POST) por padrão; "switch-only" usa apenas INIT + SWITCH;
 #   4. libera o connector no dono atual, troca o MUX, pede ao novo dono para
 #      detectar o painel e dispara udev "change" para o KWin reprovar;
-#   5. preserva o percentual de brilho entre os backlights disponíveis;
+#   5. preserva o brilho por modo do MUX (dois níveis: igpu/dgpu, como no
+#      Windows): guarda o valor atual no modo de origem e aplica o último
+#      valor salvo do modo de destino (fallback: mantém o percentual atual);
 #   6. verifica o connector de destino; em falha, tenta reverter pelo RM e
 #      mostra instruções de recuperação por TTY/reboot.
 #
@@ -50,6 +52,8 @@ fi
 BINDIR=$(dirname -- "$MUX_SELF")
 ROOTDIR=$(CDPATH= cd -- "$BINDIR/.." && pwd)
 DIR="$ROOTDIR/kernel"
+BRIGHTNESS_TOOL="$BINDIR/asustuf-brightness"
+BRIGHTNESS_STATE="${ASUSTUF_BRIGHTNESS_STATE:-/var/lib/asustuf-mux/brightness.json}"
 LOGDIR="${ASUSTUF_MUX_LOG_DIR:-/var/log/asus-tuf-mux}"
 mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
 
@@ -69,6 +73,7 @@ case "$TARGET" in
     dgpu|igpu) ;;
     *) echo "ERRO: alvo inválido: $TARGET (use dgpu ou igpu)" >&2; usage >&2; exit 2 ;;
 esac
+if [ "$TARGET" = "dgpu" ]; then SRC_MODE=igpu; else SRC_MODE=dgpu; fi
 case "$PREOPS" in
     full|switch-only) ;;
     *) echo "ERRO: modo inválido: $PREOPS (use full ou switch-only)" >&2; usage >&2; exit 2 ;;
@@ -249,7 +254,17 @@ apply_brightness_pct() {
     [ "$applied" = "1" ]
 }
 
-PCT=$(capture_brightness_pct || true)
+PCT=""
+if [ -x "$BRIGHTNESS_TOOL" ]; then
+    BR_REC=$("$BRIGHTNESS_TOOL" --state "$BRIGHTNESS_STATE" record "$SRC_MODE" 2>>"$LOGF" || true)
+    PCT=$(printf '%s' "$BR_REC" | head -n 1 | tr -cd '0-9')
+fi
+if [ -z "$PCT" ]; then
+    PCT=$(capture_brightness_pct || true)
+    if [ -n "$PCT" ]; then
+        log "brightness: asustuf-brightness indisponível/falhou; usando captura direta (${PCT}%)"
+    fi
+fi
 
 log "=== asustuf-mux-switch -> $TARGET cmd=$CMD preops=$PREOPS $(date -Is) ==="
 log "cards: igpu=$(basename "$IG_CARD") dgpu=$(basename "$NV_CARD") painel: $(basename "$IG_CONN") + $(basename "$NV_CONN")"
@@ -259,7 +274,7 @@ for b in /sys/class/backlight/*; do
     [ -d "$b" ] || continue
     log "backlight antes: $(basename "$b")=$(cat "$b/brightness" 2>/dev/null || echo '?')/$(cat "$b/max_brightness" 2>/dev/null || echo '?')"
 done
-log "brilho capturado: ${PCT:-indisponível}%"
+log "brilho capturado (modo $SRC_MODE): ${PCT:-indisponível}%"
 KWIN_PID_BEFORE=$(pgrep -x kwin_wayland 2>/dev/null | head -n 1 || true)
 log "kwin pid antes: ${KWIN_PID_BEFORE:-nenhum}"
 
@@ -357,8 +372,23 @@ dmesg 2>/dev/null | tail -n +"$((N + 1))" | grep -iE 'asustufmux|NVRM' | tail -n
 sync
 rmmod asustufmux 2>/dev/null || true
 
-# --- 5. brilho no novo dono ------------------------------------------------
-if [ -n "$PCT" ]; then
+# --- 5. brilho no novo dono: restaura o valor salvo do modo de destino -----
+if [ -n "$PCT" ] && [ -x "$BRIGHTNESS_TOOL" ]; then
+    BT_OUT=$("$BRIGHTNESS_TOOL" --state "$BRIGHTNESS_STATE" target "$TARGET" --fallback "$PCT" 2>>"$LOGF" || true)
+    RAW_AFTER=$(printf '%s\n' "$BT_OUT" | awk 'NR==1{print $1}')
+    TARGET_PCT=$(printf '%s\n' "$BT_OUT" | awk 'NR==1{print $2}')
+    TARGET_SRC=$(printf '%s\n' "$BT_OUT" | awk 'NR==1{print $3}')
+    case "$RAW_AFTER" in ''|*[!0-9]*) RAW_AFTER="?" ;; esac
+    case "$TARGET_PCT" in ''|*[!0-9]*) TARGET_PCT="" ;; esac
+    log "brightness: bruto do EC após a troca (modo $TARGET)=${RAW_AFTER}%"
+    if [ -n "$TARGET_PCT" ]; then
+        log "brightness: por modo -> $SRC_MODE=${PCT}% guardado; $TARGET=${TARGET_PCT}% (${TARGET_SRC:-?})"
+        apply_brightness_pct "$TARGET_PCT" || log "brightness: nenhum backlight pôde ser ajustado (continuando)"
+    else
+        log "brightness: alvo do modo $TARGET indisponível; aplicando percentual atual ${PCT}%"
+        apply_brightness_pct "$PCT" || log "brightness: nenhum backlight pôde ser ajustado (continuando)"
+    fi
+elif [ -n "$PCT" ]; then
     apply_brightness_pct "$PCT" || log "brightness: nenhum backlight pôde ser ajustado (continuando)"
 else
     log "brightness: percentual não pôde ser lido antes da troca (continuando)"
