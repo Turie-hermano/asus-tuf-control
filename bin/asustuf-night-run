@@ -1,0 +1,38 @@
+#!/bin/sh
+# Ponto de entrada único para a noite: instala dependências do sistema se
+# faltarem (cardwire/rust via pacman, pedindo a senha uma vez), compila tudo
+# como usuário, roda o self-test e inicia o laboratório noturno como root.
+#
+# Uso (como usuário normal, NÃO como root):
+#   ./bin/asustuf-night-run --hours 8
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$DIR"
+
+if [ "$(id -u)" = "0" ]; then
+    echo "ERRO: rode como seu usuário normal (turie). O script chama sudo apenas quando necessário." >&2
+    exit 2
+fi
+
+NEED=""
+if ! command -v cardwire >/dev/null 2>&1; then
+    NEED="$NEED cardwire"
+fi
+if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+    NEED="$NEED rust"
+fi
+if [ -n "$NEED" ]; then
+    echo "== Dependências ausentes:$NEED =="
+    echo "Instalando com pacman (a senha do sudo será pedida uma vez)..."
+    # shellcheck disable=SC2086
+    sudo pacman -S --needed --noconfirm $NEED
+fi
+
+echo "== Compilando (como usuário $(id -un)) =="
+sh ./bin/asustuf-build-all
+
+echo "== Self-test interno =="
+./bin/asustuf-night-lab --self-test
+
+echo "== Iniciando laboratório noturno (root; a senha pode ser pedida novamente) =="
+exec sudo -E env ASUSTUF_USER="$(id -un)" ASUSTUF_ROOT="$DIR" ./bin/asustuf-night-lab "$@"

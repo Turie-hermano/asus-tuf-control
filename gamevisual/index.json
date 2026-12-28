@@ -1,0 +1,111 @@
+{
+ "schema": 1,
+ "title": "GameVisual (ASUS TUF FX507VV) — LUTs 1D reais",
+ "capture": {
+  "platform": "Windows 11, painel interno BOE0B68 (EDID 0xE509:0x0B68)",
+  "pipeline": "Intel IGCL pixel transformation, bloco 1D_LUT 327428, 3 canais × 256 entradas de 8 bits",
+  "note": "Curvas capturadas do AsusSplendid 2.1.57.0 com os ICMs oficiais instalados."
+ },
+ "modes": [
+  {
+   "id": "default",
+   "label": "Padrão",
+   "label_source": "Default",
+   "group": "base",
+   "description": "Identidade: sem ajuste de cor.",
+   "identity": true,
+   "sha256_rgb8_768": "f3a25aa93aa2fbba28d79260535bbd6a5eb0fc1c24a8b0f04e12b484c1dfe363",
+   "file": "profiles/default.json"
+  },
+  {
+   "id": "racing",
+   "label": "Corrida",
+   "label_source": "Racing",
+   "group": "gamevisual",
+   "description": "Pretos levantados (~+15/255), branco saturando em ~240; mesmo ganho nos três canais.",
+   "identity": false,
+   "sha256_rgb8_768": "8e49a4318d18681992f822f03432b8a47548d995fd0c3b8825e76357f7997379",
+   "file": "profiles/racing.json"
+  },
+  {
+   "id": "scenery",
+   "label": "Paisagem",
+   "label_source": "Scenery",
+   "group": "gamevisual",
+   "description": "Pretos levantados (~+26/255), branco saturando em ~229; mesmo ganho nos três canais.",
+   "identity": false,
+   "sha256_rgb8_768": "97aa98bb1a4b930847218871a2c8210dcffaedc3ad100f99e318e78701798e54",
+   "file": "profiles/scenery.json"
+  },
+  {
+   "id": "rtsrpg",
+   "label": "RTS/RPG",
+   "label_source": "RTS/RPG",
+   "group": "gamevisual",
+   "description": "Canal R reduzido (ganho ~0,943, teto ~233); G/B quase identidade.",
+   "identity": false,
+   "sha256_rgb8_768": "cb6e1e78b6ac9029ef2438285d6fd758636d292d6c67682ad1369e281641694b",
+   "file": "profiles/rtsrpg.json"
+  },
+  {
+   "id": "fps",
+   "label": "FPS",
+   "label_source": "FPS",
+   "group": "gamevisual",
+   "description": "Canal G levantado (~+10/255); R/B quase identidade.",
+   "identity": false,
+   "sha256_rgb8_768": "b0c8ed8a4a99fcfb59b2ab71c0dce97e5e814cd4f79497757b59ec6bb31f1c4d",
+   "file": "profiles/fps.json"
+  },
+  {
+   "id": "cinema",
+   "label": "Cinema",
+   "label_source": "Cinema",
+   "group": "gamevisual",
+   "description": "Contraste reduzido: R/G ganho ~0,843 + offset ~21; B +31 (sombras levemente azuladas).",
+   "identity": false,
+   "sha256_rgb8_768": "615a62786a52e97b04e9326049502e20afd58aac972c20a11452e1aec4c7f1f9",
+   "file": "profiles/cinema.json"
+  },
+  {
+   "id": "vivid",
+   "label": "Vívido",
+   "label_source": "Vivid",
+   "group": "gamevisual",
+   "description": "Curva em S nos três canais: meios-tons +13, altas luzes comprimidas.",
+   "identity": false,
+   "sha256_rgb8_768": "96e231af2601be96f4c33a895d25b4e839dbd39494ad2f934f213bbdb6a8c1e1",
+   "file": "profiles/vivid.json"
+  },
+  {
+   "id": "eyecare-l1",
+   "label": "Proteção ocular 1",
+   "label_source": "Eyecare L1",
+   "group": "eyecare",
+   "description": "Filtro quente suave: B × ~0,894, R/G ~0,98.",
+   "identity": false,
+   "sha256_rgb8_768": "c665ca364296018c776979c24aac767e2c4f9977c052fc931d57c26ad610fd69",
+   "file": "profiles/eyecare-l1.json"
+  },
+  {
+   "id": "eyecare-l2",
+   "label": "Proteção ocular 2",
+   "label_source": "Eyecare L2",
+   "group": "eyecare",
+   "description": "Filtro quente médio: B × ~0,827, G ~0,953.",
+   "identity": false,
+   "sha256_rgb8_768": "08c4356af36e09b778244a4a033ec572e7e020c036a4ed747d05af9c3da48059",
+   "file": "profiles/eyecare-l2.json"
+  },
+  {
+   "id": "eyecare-l4",
+   "label": "Proteção ocular 4",
+   "label_source": "Eyecare L4",
+   "group": "eyecare",
+   "description": "Filtro quente forte: B × ~0,675, G ~0,896.",
+   "identity": false,
+   "sha256_rgb8_768": "9594789a3cae289be99b52bfb1cc58374333d8269f799c6d2e0aa13e47e90133",
+   "file": "profiles/eyecare-l4.json"
+  }
+ ]
+}

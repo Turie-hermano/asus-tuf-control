@@ -16,6 +16,12 @@ iGPU e a dGPU **com a sessão viva**.
 >   Predator; o caminho de troca no ASUS é experimental.
 > - Um erro de MUX pode deixar a tela apagada até reiniciar. Leia
 >   [docs/recuperacao.md](docs/recuperacao.md) antes de testar.
+> - O projeto agora inclui a base da central de controle Linux: GameVisual
+>   real (LUTs 1D capturadas do Windows aplicadas via ICC/vcgt + KMS pelo KWin),
+>   daemon D-Bus em Rust (`asustufd`), helper privilegiado, UI Qt6/QML +
+>   Kirigami e laboratório noturno de validação. Veja
+>   [docs/software.md](docs/software.md) e
+>   [docs/laboratorio-noturno.md](docs/laboratorio-noturno.md).
 > - O caminho de troca ao vivo exige opt-in explícito e não é ativado no boot.
 > - O projeto não distribui ROMs, ISOs nem arquivos de jogos, e não é afiliado à
 >   ASUS nem à NVIDIA.
@@ -37,7 +43,12 @@ FX507VV, as travas de segurança, os scripts e a documentação estão na branch
 | Preflight read-only | **PASS** em `data/linux/preflight-pass-cachyos.log` |
 | Troca ao vivo (`asustuf-mux-switch`) | **Ida e volta validadas em 2026-12-27**: `dgpu` (janela escura 1,36 s) e `igpu` (1,59 s), sessão preservada, brilho 50% |
 | Fallback WMI com reboot (`asustuf-mux-reboot-wmi`) | Script criado; não testado |
-| systemd unit | Criada; não instalada/testada |
+| systemd unit do MUX | Criada; não instalada/testada |
+| GameVisual Linux (`bin/asustuf-gamevisual`) | **9/9 modos aplicados no iGPU** via KWin 6.8 ICC/vcgt + KMS `GAMMA_LUT` (1024 entradas, sem shadow buffer); restauração do `kwinoutputconfig.json` confirmada; MUX dGPU a validar no laboratório |
+| Áudio (`asustufd` + Easy Effects) | Presets Dolby e microfone listados/carregados via D-Bus; bypass global testado; autoload exibido |
+| Daemon/helper/UI | `asustufd` D-Bus e `asustuf-helper` compilados e testados como usuário; UI Qt6/QML+Kirigami carrega e renderiza (offscreen) |
+| `cardwire` (eBPF) | Pacote CachyOS 0.12.5-1 disponível; validação de D3cold/suspensão no FX507VV fica para o laboratório noturno |
+| Laboratório noturno (`bin/asustuf-night-lab`) | Pronto: 17 fases, 3 ciclos MUX, 3 ciclos cardwire, 7 suspensões com RTC, delays de 15–38 min, limpeza/restauração e relatório |
 
 Resultado relevante do preflight (`data/linux/preflight-pass-cachyos.log`):
 
@@ -55,6 +66,52 @@ conectou em `card0-eDP-2`; a volta (`igpu`) também reconectou `card1-eDP-1`
 apesar de o RM registrar `0x55` em `SWITCH_DISP_MUX` (estado mudou para
 `INTEGRATED_GPU` e o connector subiu). O brilho foi preservado e o KWin manteve
 o mesmo PID nos dois sentidos.
+
+## Software Linux (GameVisual, daemon, UI e laboratório noturno)
+
+![TUF Control — Visão geral](docs/img/tuf-control-visao-geral.png)
+![TUF Control — GameVisual](docs/img/tuf-control-gamevisual.png)
+
+Depois de clonar/atualizar o repositório, compile tudo sem root:
+
+```bash
+./bin/asustuf-build-all     # ferramentas C + asustufd/asustuf-helper + UI Qt6
+./bin/asustuf-control       # inicia o daemon de sessão e abre a UI TUF Control
+```
+
+GameVisual pela linha de comando (não precisa root):
+
+```bash
+./bin/asustuf-gamevisual list
+./bin/asustuf-gamevisual apply cinema     # KMS/direct scanout (preferEfficiency)
+./bin/asustuf-gamevisual verify
+./bin/asustuf-gamevisual revert           # restaura o output original (EDID)
+./build/drm-lut                           # lê o GAMMA_LUT atual do CRTC eDP
+```
+
+Laboratório noturno (uma noite inteira, com root apenas dentro do script):
+
+```bash
+# dependência do sistema que ainda não está instalada (o night-run instala sozinho se faltar)
+sudo pacman -S --needed --noconfirm cardwire
+
+# comando único: instala o que faltar, compila, roda self-test e inicia o laboratório
+./bin/asustuf-night-run --hours 8
+```
+
+O laboratório testa `cardwire` (bloqueio/desbloqueio, D3cold, suspensão com
+dGPU bloqueada), MUX ao vivo (3 ciclos iGPU→dGPU→iGPU com GameVisual no caminho
+dGPU), os 9 modos GameVisual no iGPU, 7 suspensões/acordar com RTC (2 com dGPU
+bloqueada, 2 no MUX dGPU, 3 em Hybrid), daemon/helper/áudio/política simulada e
+saúde contínua, com esperas de 15–38 min entre fases e soak final. Não altera
+configuração permanente e restaura tudo no fim. Logs e relatório:
+`/var/log/asustuf-lab/latest/report.md`. Veja
+[docs/laboratorio-noturno.md](docs/laboratorio-noturno.md) e
+[docs/software.md](docs/software.md).
+
+> O laboratório **não** testa a transição física AC↔bateria (exige desligar o
+> carregador) nem injeta falha artificial no RM do MUX; esses pontos estão
+> documentados no relatório.
 
 ## Requisitos
 
@@ -166,12 +223,19 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 ## Estrutura
 
 - `kernel/`: `asustufmux.c`, `Makefile`, `gen-symvers.sh`, `dkms.conf`.
-- `bin/asustuf-mux-preflight`: validação read-only completa (root).
-- `bin/asustuf-mux-status`: resumo read-only; com root consulta o RM (opcional).
-- `bin/asustuf-mux-switch`: troca ao vivo experimental (opt-in).
-- `bin/asustuf-mux-reboot-wmi`: fallback WMI com reboot (opt-in).
-- `systemd/asustuf-mux-switch@.service`: unidade oneshot opt-in.
-- `docs/`: arquitetura, validação, recuperação e índice de evidências.
+- `bin/asustuf-mux-*`: preflight, status, troca ao vivo experimental e fallback WMI.
+- `bin/asustuf-gamevisual`: GameVisual (KWin ICC/vcgt + KMS) em Python.
+- `bin/asustuf-build-*`, `bin/asustuf-control`: build local e launcher da UI/daemon.
+- `bin/asustuf-night-run`, `bin/asustuf-night-lab`: laboratório noturno e entrada única.
+- `tools/`: `drm-lut.c` (leitura do GAMMA_LUT), `mk-icc.c` (ICC sRGB + vcgt),
+  `extract-gamevisual-luts.py` e o coletor Windows.
+- `gamevisual/`: `index.json` e `profiles/*.json` (10 perfis 3×256 com SHA-256;
+  dados de cor medidos, sem binários/ICMs proprietários).
+- `daemon/`: `asustufd` (D-Bus de sessão) e `asustuf-helper` (root), em Rust.
+- `ui/`: UI `TUF Control` em Qt6/QML + Kirigami (código próprio).
+- `systemd/`, `packaging/`: unidade de usuário e esqueleto de pacote Arch/CachyOS.
+- `docs/`: arquitetura do MUX, validação, recuperação, software e laboratório noturno
+  ([software.md](docs/software.md), [laboratorio-noturno.md](docs/laboratorio-noturno.md)).
 - `data/linux/`: logs de validação no Linux (versionados). Ver
   [data/README.md](data/README.md); a coleta bruta Windows/ACPI/registro fica
   local e fora do git por privacidade, tamanho e licenciamento.
@@ -202,8 +266,11 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 
 Derivado de [predator-mux](https://github.com/ProgrmerJack/predator-mux)
 (`reference/predator-mux-main/`, MIT, Copyright (c) 2026 Abduxoliq Ashuraliyev).
-O módulo `kernel/asustufmux.c` é `Dual MIT/GPL`; os scripts e documentos deste
-repositório seguem a licença MIT (ver [LICENSE](LICENSE)), salvo os materiais
-proprietários de terceiros em `data/` e `armoury-crate/` (locais, não
-versionados) e os arquivos de referência sob suas próprias licenças (NVIDIA
-MIT; Linux GPL-2.0-or-later).
+O módulo `kernel/asustufmux.c` é `Dual MIT/GPL`; os scripts, o daemon, o helper
+e a UI deste repositório seguem a licença MIT (ver [LICENSE](LICENSE)), salvo
+materiais proprietários de terceiros em `data/` e `armoury-crate/` (locais, não
+versionados), as LUTs medidas em `gamevisual/profiles/` (dados de cor capturados
+nesta máquina, sem binários/ICMs da ASUS) e os arquivos de referência sob suas
+próprias licenças (NVIDIA MIT; Linux GPL-2.0-or-later). O `cardwire` é um pacote
+externo do repositório CachyOS (GPL-3.0), não redistribuído aqui; lcms2 (MIT),
+Qt6/Kirigami (LGPL) e Easy Effects são dependências externas.

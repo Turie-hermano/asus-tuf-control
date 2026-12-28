@@ -1,4 +1,4 @@
-# Build artifacts (kernel module)
+# Build artifacts (kernel module / ferramentas C / Rust / UI)
 *.o
 *.ko
 *.mod
@@ -11,6 +11,8 @@
 .tmp_versions/
 kernel/Module.symvers
 kernel/nvidia.symvers
+/build/
+/daemon/target/
 
 # Logs (Linux validation logs are kept below)
 *.log

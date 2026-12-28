@@ -1,0 +1,42 @@
+# Maintainer: turiehermano24-tech
+# Esqueleto experimental para CachyOS/Arch (não testado com makepkg neste ambiente).
+# A via suportada nesta fase é ./bin/asustuf-build-all + ./bin/asustuf-control.
+
+pkgname=asus-tuf-control
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Central de controle Linux para ASUS TUF Gaming F15 FX507VV (MUX, GameVisual, áudio, energia)"
+arch=('x86_64')
+url="https://github.com/turiehermano24-tech/asus-tuf-mux"
+license=('MIT')
+depends=('cardwire' 'asusctl' 'power-profiles-daemon' 'flatpak' 'python' 'python-dbus'
+         'qt6-declarative' 'qt6-quickcontrols2' 'kirigami' 'lcms2' 'libdrm' 'polkit')
+makedepends=('cargo' 'gcc' 'pkgconf' 'qt6-tools' 'git')
+source=("git+https://github.com/turiehermano24-tech/asus-tuf-mux.git#branch=asus-tuf-fx507vv")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/asus-tuf-mux"
+  export PATH="/root/.cargo/bin:$PATH"
+  sh bin/asustuf-build-all
+}
+
+package() {
+  local libdir="$pkgdir/usr/local/lib/asustuf"
+  cd "$srcdir/asus-tuf-mux"
+  install -d "$libdir" "$pkgdir/usr/local/bin" "$pkgdir/usr/share/applications" \
+             "$pkgdir/usr/lib/systemd/user" "$pkgdir/usr/share/doc/asus-tuf-control"
+  cp -a bin gamevisual kernel docs README.md LICENSE "$libdir/"
+  install -d "$libdir/build" "$libdir/daemon/target/release" "$libdir/ui"
+  install -m755 build/drm-lut build/mk-icc build/asustuf-control "$libdir/build/"
+  install -m755 daemon/target/release/asustufd daemon/target/release/asustuf-helper \
+             "$libdir/daemon/target/release/"
+  cp -a ui/qml "$libdir/ui/"
+  install -m644 packaging/asustuf-control.desktop "$pkgdir/usr/share/applications/"
+  install -m644 systemd/asustufd.service "$pkgdir/usr/lib/systemd/user/"
+  ln -sf /usr/local/lib/asustuf/bin/asustuf-control "$pkgdir/usr/local/bin/asustuf-control"
+  ln -sf /usr/local/lib/asustuf/bin/asustuf-gamevisual "$pkgdir/usr/local/bin/asustuf-gamevisual"
+  ln -sf /usr/local/lib/asustuf/bin/asustuf-night-run "$pkgdir/usr/local/bin/asustuf-night-run"
+  ln -sf /usr/local/lib/asustuf/daemon/target/release/asustuf-helper "$pkgdir/usr/local/bin/asustuf-helper"
+  ln -sf /usr/local/lib/asustuf/build/drm-lut "$pkgdir/usr/local/bin/asustuf-drm-lut"
+}

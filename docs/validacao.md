@@ -150,7 +150,16 @@ retorno isolado.
 ## O que NÃO foi validado
 
 - **Ciclos repetidos**: foi feito apenas um ciclo completo iGPU→dGPU→iGPU;
-  repetir várias vezes é o próximo teste de estabilidade.
+  repetir várias vezes é o próximo teste de estabilidade (o laboratório noturno
+  planeja 3 ciclos com GameVisual no caminho dGPU e suspensão no MUX dGPU).
+- **GameVisual no Linux**: 9/9 modos aplicados no iGPU via KWin ICC/vcgt +
+  `GAMMA_LUT` KMS (1024 entradas), restauração exata do KWin confirmada; MUX
+  dGPU (NVIDIA DRM) e ciclos longos ficam para o laboratório noturno.
+- **cardwire**: não instalado/testado neste boot; bloqueio/D3cold/retorno e
+  suspensão com dGPU bloqueada são validados pelo laboratório noturno.
+- **Daemon/UI**: `asustufd` e `asustuf-helper` testados (status, wake, áudio,
+  GameVisual via D-Bus, política simulada); UI carregada/renderizada offscreen.
+  Escrita de curvas de ventoinha e PL1/PL2 pela UI ainda não foi implementada.
 - **Modo `switch-only`**: não testado.
 - **Reversão automática em falha**: existe em código (recarrega o módulo e envia
   a sequência reversa), mas nenhum caminho de falha foi exercitado no hardware.
