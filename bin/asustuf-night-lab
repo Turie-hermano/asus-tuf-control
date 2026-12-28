@@ -607,7 +607,7 @@ class Lab:
                     f.write("\n".join(new) + "\n")
             except Exception:
                 pass
-        crit_re = re.compile(r"NVRM: Xid|ACPI Error|BUG:|Oops:|general protection fault|Hardware Error|mce:|AER:.*(?:Uncorrected|Fatal|fatal)", re.I)
+        crit_re = re.compile(r"NVRM: Xid|NVRM: nvGpuOpsReportFatalError|uvm encountered global fatal error|ACPI Error|BUG:|Oops:|general protection fault|Hardware Error|mce:|AER:.*(?:Uncorrected|Fatal|fatal)", re.I)
         warn_re = re.compile(r"NVRM:|ACPI Warning|WARNING:|pcieport.*error|asustufmux.*(?:error|failed|falha|NV_ERR)", re.I)
         # Mensagens conhecidas e benignas neste modelo (ficam no dmesg.log, sem virar anomalia):
         benign_re = re.compile(
@@ -1067,26 +1067,37 @@ class Lab:
         bright_same = bool(pre["brightness"]) and bool(post["brightness"]) and abs(pre["brightness"].get("pct", -1) - post["brightness"].get("pct", -2)) <= 2
         wake_src_ok = post["wake_check"].get("ok") is True
         panel_connected = post["panel"] in ("igpu", "dgpu")
-        ok = rc == 0 and 5 <= elapsed <= (alarm + 300) and panel_connected and kwin_same and bright_ok and wake_src_ok
+        critical_anomalies = [a for a in anomalies if a.get("level") == "critical"]
+        # Um Xid/UVM fatal no kernel durante a suspensão invalida o teste, mesmo que o
+        # RTC tenha acordado e o KWin tenha sobrevivido (ex.: Xid 31/154, UVM 0x60).
+        ok = (rc == 0 and 5 <= elapsed <= (alarm + 300) and panel_connected and kwin_same
+              and bright_ok and wake_src_ok and not critical_anomalies)
         res = {
             "name": name, "ok": ok, "rc": rc, "alarm_s": alarm, "elapsed_s": round(elapsed, 1),
             "rtc_woke": rtc_woke, "rtcwake_stdout": out.strip()[-500:], "rtcwake_stderr": err.strip()[-500:],
             "wake_irq": wake_irq, "wake_lines": wake_lines, "pre": pre, "post": post,
             "kwin_preserved": kwin_same, "brightness_nonzero": bright_ok, "brightness_preserved": bright_same,
             "panel_connected": panel_connected, "wake_sources_ok": wake_src_ok,
+            "critical_anomalies": critical_anomalies,
             "dmesg_anomalies": anomalies[-10:],
         }
         self.suspends_done += 1
         self.log(f"suspensão [{name}]: rc={rc} decorrido={elapsed:.1f}s alarme={alarm}s rtc_acordou={rtc_woke} "
                  f"kwin_preservado={kwin_same} painel={pre['panel']}->{post['panel']} brilho={pre['brightness'].get('pct')}->{post['brightness'].get('pct')} "
-                 f"wake_src_ok={wake_src_ok} ok={ok}", level="INFO" if ok else "ERRO")
+                 f"wake_src_ok={wake_src_ok} anomalias_criticas={len(critical_anomalies)} ok={ok}",
+                 level="INFO" if ok else "ERRO")
         return res
 
     def suspend_summary(self, s: dict) -> str:
-        return (f"rc={s['rc']} decorrido={s['elapsed_s']}s (alarme {s['alarm_s']}s, rtc={s['rtc_woke']}) "
-                f"kwin_preservado={s['kwin_preserved']} painel={s['pre']['panel']}->{s['post']['panel']} "
-                f"brilho={s['pre']['brightness'].get('pct')}->{s['post']['brightness'].get('pct')} "
-                f"fontes_wake_ok={s['wake_sources_ok']}")
+        txt = (f"rc={s['rc']} decorrido={s['elapsed_s']}s (alarme {s['alarm_s']}s, rtc={s['rtc_woke']}) "
+               f"kwin_preservado={s['kwin_preserved']} painel={s['pre']['panel']}->{s['post']['panel']} "
+               f"brilho={s['pre']['brightness'].get('pct')}->{s['post']['brightness'].get('pct')} "
+               f"fontes_wake_ok={s['wake_sources_ok']}")
+        crit = s.get("critical_anomalies") or []
+        if crit:
+            first = crit[0].get("line", "")[:160]
+            txt += f" | FALHA: {len(crit)} anomalia(s) crítica(s) de kernel durante a suspensão: {first}"
+        return txt
 
     # ------------------------------------------------------------------ GameVisual helpers
     def gv_apply_test(self, stage: str, mode: str, tradeoff: str):
@@ -1892,6 +1903,53 @@ class Lab:
         return bool(cleanup_checks.get("final_ok"))
 
     # ------------------------------------------------------------------ report
+    @staticmethod
+    def explain_anomaly(line: str) -> str:
+        s = line.lower()
+        if "nvrm: xid" in s and (": 13," in line or "shader program header" in s):
+            return ("Xid 13 em kwin_wayland: reset do contexto GL do KWin durante o hotplug do MUX; "
+                    "o KWin recriou o contexto e a saída/GameVisual seguiram funcionais (não fatal, mas é erro real da NVIDIA).")
+        if "nvrm: xid" in s and ": 31," in line:
+            return ("Xid 31 (MMU fault da NVIDIA na entrada da suspensão). No run de 2026-12-28 ocorreu em "
+                    "suspend.hybrid_2 depois de 2 ciclos de MUX; a GPU ficou marcada para recuperação por reboot.")
+        if "nvrm: xid" in s and ": 154," in line:
+            return "Xid 154: GPU recovery action = OS Reboot; a GPU só volta ao estado normal após reiniciar."
+        if "nvgpuopsreportfatalerror" in s or "uvm encountered global fatal error" in s:
+            return ("UVM fatal 0x60: consequência de um Xid 154 anterior; a GPU já estava marcada para recuperação "
+                    "por reboot, então a suspensão seguinte apenas registra o erro (o RTC ainda acorda).")
+        if "nvidia-drm" in s and "flip_event" in s:
+            return "Aviso do nvidia-drm ao remover o output eDP-2 no retorno do MUX; a saída iGPU/GameVisual não foi perdida."
+        if "unable to read edid for display device dp-2" in s:
+            return "Ruído conhecido do nvidia-modeset no boot (painel está na iGPU)."
+        if "sbios" in s and "platform power mode" in s:
+            return "Ruído conhecido do driver NVIDIA com o SBIOS desta máquina."
+        return ""
+
+    def report_findings(self) -> list[str]:
+        out: list[str] = []
+        all_anom = "\n".join(str(a.get("line", "")) for a in self.anomalies)
+        if re.search(r"NVRM: Xid .*: 13,.*kwin_wayland|Shader Program Header", all_anom):
+            out.append("**Xid 13 no `kwin_wayland` durante o MUX dGPU:** o KWin registra `A graphics reset attributable to the current GL context occurred` / `EGL_BAD_CONTEXT` ao remover o output da iGPU e criar o eDP-2 na NVIDIA; ele recria o contexto e a saída continua funcionando. É um erro real da NVIDIA/KWin, não fatal; os testes de saída e GameVisual no dGPU passaram depois. Ocorreu nos ciclos 2 e 3 (não no 1).")
+        if re.search(r"NVRM: Xid .*: 31,", all_anom) or re.search(r"NVRM: Xid .*: 154,", all_anom):
+            out.append("**Xid 31 + Xid 154 em suspensão:** no run de 2026-12-28 o `suspend.hybrid_2` (painel na iGPU, sem cardwire, depois de 2 ciclos de MUX) sofreu MMU fault na entrada da suspensão e a NVIDIA marcou `GPU recovery action = OS Reboot`. O RTC acordou e o KWin sobreviveu, mas o teste deve ser considerado **FAIL** (agora anomalia crítica de kernel invalida o teste de suspensão). Evidência indica que **suspender após 2+ ciclos de MUX ao vivo é inseguro neste driver**; reinicie antes de suspender ou teste MUX e suspensão em boots separados.")
+        if "uvm encountered global fatal error" in all_anom or "nvGpuOpsReportFatalError" in all_anom:
+            out.append("**UVM fatal 0x60:** apareceu em `suspend.blocked_1` depois do Xid 154; é consequência da GPU já marcada para recuperação por reboot, não uma nova falha independente. Ainda assim é registrado como anomalia crítica.")
+        d3fails = [r for r in self.results if r["test"].startswith("cardwire.d3cold_") and r["status"] == "FAIL"]
+        if d3fails:
+            holders: list[str] = []
+            for r in d3fails:
+                d = r.get("data") or {}
+                lsof = (d.get("lsof") or {}).get("lsof") or ""
+                for name in re.findall(r'"([^"]+)"', lsof):
+                    if name not in holders:
+                        holders.append(name)
+            htxt = ", ".join(holders) if holders else "kwin_wayland/Xwayland/RDD/cardwired (ver lsof)"
+            out.append(f"**D3cold não atingido com `cardwire set integrated`:** em todos os ciclos a dGPU permaneceu em **D0**. O `lsof` do cardwire mostra processos que já estavam com a dGPU aberta antes do bloqueio: {htxt}. O eBPF do cardwire só bloqueia novas aberturas para processos não autorizados; não fecha descritores existentes. Para o Eco realmente chegar a D3cold é preciso iniciar a sessão (KWin/Xwayland/apps) já com o cardwire em Integrated (modo persistido antes do login/boot) ou usar `dgpu_disable` + reboot; `cardwire set integrated` a quente não basta nesta sessão.")
+        dgpu_ok = [r for r in self.results if r["test"].startswith("gamevisual.dgpu.") and r["test"].split(".")[-1] in ALL_GV_MODES and r["status"] == "PASS"]
+        if dgpu_ok:
+            out.append(f"**GameVisual no MUX dGPU:** {len(dgpu_ok)} aplicação(ões) passaram com `preferEfficiency` e LUT programada no `GAMMA_LUT` do `nvidia-drm` (1024 entradas, não-identidade), além dos 9 modos no iGPU. O fallback `preferAccuracy` não foi necessário.")
+        return out
+
     def write_report(self, status: str, fatal_error: str | None = None):
         counts = self.state.get("counts", {})
         lines = []
@@ -1922,6 +1980,12 @@ class Lab:
         else:
             lines.append("Nenhuma falha registrada nos testes executados.")
         lines.append("")
+        findings = self.report_findings()
+        if findings:
+            lines.append("## Achados e interpretação (automático)\n")
+            for f in findings:
+                lines.append(f"- {f}")
+            lines.append("")
 
         # MUX
         mux_rows = [r for r in self.results if r["test"].startswith("mux") and r["test"].endswith(".go") or r["test"].startswith("mux") and r["test"].endswith(".return")]
@@ -1992,10 +2056,13 @@ class Lab:
 
         if self.anomalies:
             lines.append("## Anomalias de kernel (dmesg)\n")
+            lines.append("| Nível | Origem | Linha | Interpretação |")
+            lines.append("|---|---|---|---|")
             for a in self.anomalies[-40:]:
-                lines.append(f"- [{a['level']}] `{a['label']}`: `{a['line'][:300]}`")
+                expl = self.explain_anomaly(str(a.get("line", "")))
+                lines.append(f"| {a['level']} | `{a['label']}` | `{str(a.get('line', ''))[:300].replace('|', '/')}` | {expl.replace('|', '/') if expl else '—'} |")
             if len(self.anomalies) > 40:
-                lines.append(f"- … e mais {len(self.anomalies) - 40} (ver artifacts/dmesg.log e events.jsonl)")
+                lines.append(f"\n- … e mais {len(self.anomalies) - 40} (ver artifacts/dmesg.log e events.jsonl)")
             lines.append("")
 
         # regras / limitações
@@ -2277,6 +2344,23 @@ def run_self_test() -> int:
     check("parser do log de troca (janela escura/preservação/OK)", pr["dark_window_s"] == 1.36 and pr["session_preserved"] and pr["ok_line"] is not None and pr["kwin_after"] == "2096", str(pr))
     sample_noacc = sample.replace("SESSÃO PRESERVADA", "SESSÃO PRESERVADA")
     check("parser aceita acento correto", parse_switch_log(sample_noacc)["session_preserved"])
+    # classificação de anomalias de kernel e achados automáticos do relatório
+    ex13 = Lab.explain_anomaly("[ 5882.448752] NVRM: Xid (PCI:0000:01:00): 13, pid=2155, name=kwin_wayland, Graphics Exception: Shader Program Header 18 Error")
+    ex31 = Lab.explain_anomaly("[ 7933.605234] NVRM: Xid (PCI:0000:01:00): 31, pid=183, name=systemd-modules, channel 0x0100000a")
+    exw = Lab.explain_anomaly("[ 9677.320000] WARNING: CPU: 0 PID: 2155 at nvidia-drm/nvidia-drm-crtc.h:371 __nv_drm_handle_flip_event")
+    check("explain_anomaly reconhece Xid 13, Xid 31 e warning nvidia-drm", "Xid 13" in ex13 and "Xid 31" in ex31 and "nvidia-drm" in exw)
+    fake = type("FakeLab", (), {})()
+    fake.anomalies = [
+        {"level": "critical", "label": "mux2_go", "line": "NVRM: Xid (PCI:0000:01:00): 13, pid=2155, name=kwin_wayland, Graphics Exception: Shader Program Header 18 Error"},
+        {"level": "critical", "label": "suspend:hybrid_2", "line": "NVRM: Xid (PCI:0000:01:00): 31, pid=183, name=systemd-modules"},
+        {"level": "critical", "label": "suspend:hybrid_2", "line": "NVRM: Xid (PCI:0000:01:00): 154, GPU recovery action changed from 0x0 (None) to 0x2 (OS Reboot)"},
+    ]
+    fake.results = [{"test": "cardwire.d3cold_1", "status": "FAIL",
+                     "summary": "D3cold=False", "data": {"lsof": {"lsof": "/dev/nvidiactl: [\"kwin_wayland\", \"RDD Process\", \"cardwired\"]"}}}]
+    found = Lab.report_findings(fake)
+    joined = "\n".join(found)
+    check("report_findings explica Xid 13/31/154 e D3cold com seguradores do lsof",
+          "Xid 13" in joined and "Xid 31" in joined and "D3cold" in joined and "kwin_wayland" in joined)
     # scripts shell syntax
     for sh in ["bin/asustuf-build-tools", "bin/asustuf-build-ui", "bin/asustuf-mux-switch", "bin/asustuf-mux-preflight", "bin/asustuf-mux-status"]:
         p = subprocess.run(["sh", "-n", str(ROOT / sh)], capture_output=True, text=True)

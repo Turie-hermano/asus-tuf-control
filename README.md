@@ -115,8 +115,13 @@ de 11 min); com `--hours 4` termina em ~4 h, com `--hours 8` o restante é soak
 final. Relatório parcial é reescrito a cada fase. Não altera configuração
 permanente e restaura tudo no fim. Logs e relatório:
 `/var/log/asustuf-lab/latest/report.md`. Veja
+2º run: MUX 3 ciclos + GameVisual dGPU/iGPU passaram; D3cold nunca foi
+atingido com cardwire Integrated a quente (KWin/Xwayland/RDD mantêm a dGPU
+aberta em D0 — `lsof` em artifacts); Xid 13 do KWin no hotplug dos ciclos 2/3;
+Xid 31/154 em suspensão Hybrid após 2 ciclos de MUX (agora anomalia crítica
+reprova o teste de suspensão). Veja
 [docs/laboratorio-noturno.md](docs/laboratorio-noturno.md) (inclui o
-diagnóstico do 1º run) e [docs/software.md](docs/software.md).
+diagnóstico dos runs 1 e 2) e [docs/software.md](docs/software.md).
 
 > O laboratório **não** testa a transição física AC↔bateria (exige desligar o
 > carregador) nem injeta falha artificial no RM do MUX; esses pontos estão

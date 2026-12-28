@@ -223,6 +223,85 @@ hybrid_1) acordaram pelo RTC, preservaram o KWin e os conectores; o KWin
 manteve o PID nas trocas; helper/daemon/áudio/política simulada passaram; o
 retorno dGPU→iGPU do MUX1 funcionou (janela 1,32 s).
 
+## Resultado do 2º run (2026-12-28 05:34–09:31, 4 h, log `20261228-053440`)
+
+**81 PASS, 6 FAIL, 2 SKIP, limpeza OK.** O relatório completo está em
+`/var/log/asustuf-lab/20261228-053440/report.md`.
+
+### Passou
+
+- **MUX ao vivo:** 3 ciclos iGPU→dGPU→iGPU completos. Ida: 1,38 s / 1,35 s /
+  1,34 s de janela escura; volta: 1,56 s / 1,58 s / 1,51 s. KWin PID 2155
+  preservado, saída validada no KWin (`eDP-2` na ida, `eDP-1` na volta) e
+  `nvidia-smi display_active=Enabled` em todos os ciclos; brilho 35%.
+- **GameVisual:** 9/9 modos no iGPU e 6 aplicações no MUX dGPU (`cinema`,
+  `eyecare-l4`, `fps`, `vivid`, `racing`, `eyecare-l2`) passaram com
+  `preferEfficiency` e LUT real no `GAMMA_LUT` do **`nvidia-drm`** (1024
+  entradas, não-identidade; blobs 793–797). O fallback `preferShader` não foi
+  necessário. Restauração para EDID/PreferAccuracy confirmada (no nvidia-drm o
+  `drm-lut` cai no GETGAMMA legado e mostra um padrão 0/65280 que não
+  representa a LUT ativa; o blob GAMMA_LUT está 0).
+- **Suspensão/wake:** as 5 suspensões acordaram pelo RTC (75 s → ~78 s),
+  KWin preservado, painel e brilho mantidos, fontes de wake OK.
+- **cardwire:** bloqueio/desbloqueio eBPF, GPU marcada `blocked`, acesso
+  negado a `/dev/nvidiactl`/`nvidia-smi` e retorno ao Hybrid passaram nos 3
+  ciclos.
+- **Daemon/helper/áudio/política simulada e limpeza:** todos PASS; estado final
+  restaurado (painel iGPU, GameVisual original, cardwired parado, módulo
+  descarregado, atributos ASUS originais, brilho 11% basal, inibição de tela
+  liberada).
+
+### Falhas e achados reais
+
+1. **D3cold NÃO foi atingido em nenhum ciclo do cardwire (4 FAIL).**
+   `cardwire gpu 1 --power` via daemon mostrou `D0` o tempo todo (184 s / 120 s
+   / 60 s / 120 s). O `lsof` do cardwire mostra por que:
+   `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/dri/card0`, `/dev/dri/renderD129`
+   estavam abertos por `kwin_wayland`, `RDD Process`, `Xwayland`, `systemd`,
+   `systemd-logind` e `python` **antes** do bloqueio. O eBPF do cardwire só
+   nega novas aberturas; não fecha descritores existentes. Conclusão: em uma
+   sessão KDE já iniciada, `cardwire set integrated` sozinho **não** coloca a
+   dGPU em D3cold. Para o modo Eco realmente economizar, é preciso iniciar a
+   sessão (KWin/Xwayland/apps) já com o cardwire em Integrated (modo persistido
+   antes do login/boot) ou usar `dgpu_disable=1` + reboot.
+2. **Xid 13 no `kwin_wayland` nos ciclos 2 e 3 (2 FAIL de health).** No
+   instante da troca para dGPU, o KWin registra `A graphics reset attributable
+   to the current GL context occurred`, `EGL_BAD_CONTEXT`, `Rendering a layer
+   failed` e a NVIDIA registra `Xid 13 Graphics Exception: Shader Program
+   Header 18 Error` no processo `kwin_wayland`. O KWin recria o contexto, a
+   saída e o GameVisual dGPU continuam funcionando (todos os testes funcionais
+   passaram depois), mas é um erro real da NVIDIA/KWin. O ciclo 1 não
+   apresentou Xid 13.
+3. **Xid 31 + Xid 154 em `suspend.hybrid_2` (GRAVE).** Depois de 2 ciclos de
+   MUX, a suspensão em Hybrid/iGPU (sem cardwire) sofreu `NVRM Xid 31` (MMU
+   Fault, ENGINE CE2_PBDMA0) na entrada da suspensão e `Xid 154` (GPU recovery
+   action = OS Reboot). O RTC acordou e o KWin sobreviveu, mas a GPU ficou
+   marcada para recuperação por reboot. O teste antigo marcou `PASS` porque só
+   olhava rc/RTC/KWin; o laboratório agora considera **anomalia crítica de
+   kernel como falha do teste de suspensão** (e `nvGpuOpsReportFatalError`/UVM
+   fatal 0x60 como crítico).
+4. **UVM fatal 0x60 em `suspend.blocked_1` (consequência do Xid 154).** A
+   suspensão seguinte (já com a GPU marcada para reboot) registrou
+   `uvm encountered global fatal error 0x60, requiring os reboot to recover`;
+   o RTC acordou normalmente. É consequência do Xid 154, não uma falha
+   independente.
+5. **Aviso `nvidia-drm` no retorno do ciclo 3:** `WARNING ...
+   __nv_drm_handle_flip_event`; a saída iGPU/GameVisual não foi perdida.
+
+### Interpretação para o produto
+
+- O **GameVisual no Linux está validado nos dois caminhos** (iGPU e MUX dGPU,
+  KMS offload) e o **MUX ao vivo funciona em 3 ciclos** com sessão preservada.
+- **Suspender depois de 2+ ciclos de MUX ao vivo é inseguro** neste driver
+  (Xid 13 no hotplug → Xid 31/154 na suspensão seguinte). Para o laboratório,
+  MUX e suspensão devem ser testados em **boots separados** (ou reiniciar antes
+  de suspender). Após este run, reinicie a máquina para limpar o estado de
+  recuperação da GPU (Xid 154).
+- **cardwire Integrated a quente não dá D3cold** com KWin/Xwayland/RDD já
+  rodando. O modo Eco precisa ser aplicado antes do login/boot, ou trocado por
+  `dgpu_disable` + reboot; a política precisa ser revista antes de prometer
+  D3cold no perfil bateria.
+
 ## Limitações
 
 - A troca real AC↔bateria não é automatizada; a política é validada em modo
@@ -237,6 +316,14 @@ retorno dGPU→iGPU do MUX1 funcionou (janela 1,32 s).
   suspensão) é uma limitação de integração ainda em investigação; por isso o
   laboratório roda cardwire depois dos ciclos de MUX e documenta o resultado de
   D3cold com e sem KWin segurando a dGPU.
+- **No 2º run (2026-12-28):** `cardwire set integrated` a quente **não atingiu
+  D3cold** (dGPU permaneceu em D0; `lsof` mostrou `kwin_wayland`, `RDD
+  Process`, `Xwayland` etc. com a dGPU aberta antes do bloqueio). Além disso,
+  após 2 ciclos de MUX o `suspend.hybrid_2` sofreu **Xid 31/154** (recuperação
+  = OS Reboot), e o hotplug dos ciclos 2 e 3 gerou **Xid 13** no
+  `kwin_wayland` (recuperado, sem perda de saída). Ver a seção
+  “Resultado do 2º run” acima. Para o próximo teste, separe MUX e suspensão em
+  boots distintos.
 
 ## Como interpretar o resultado
 

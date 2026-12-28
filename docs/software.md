@@ -115,7 +115,8 @@ Uso: `asustuf-helper [--root DIR] <comando>`; saída sempre JSON.
 `cardwire` (pacote CachyOS 0.12.5-1, GPL-3.0) usa eBPF LSM para esconder os
 dispositivos da dGPU de processos não autorizados e colocá-la em D3cold. O
 laboratório noturno mede o `power_state` pelo daemon (o processo do lab também
-é bloqueado pelo eBPF) e restaura `/etc/cardwire` e `/var/lib/cardwire`.
+é bloqueado pelo eBPF), salva o `lsof` do cardwire e restaura `/etc/cardwire` e
+`/var/lib/cardwire`.
 
 **Interação conhecida com o KWin (1º run, 2026-12-28):** o KWin abre as duas
 GPUs no boot e não está na whitelist do cardwire. Em `Integrated`, ele não
@@ -128,6 +129,16 @@ desativada por padrão: no 1º run ela gerou `NVRM Xid 31`/`Xid 154` (recuperaç
 = OS Reboot). A política Eco/Integrated em produção precisa considerar que,
 após um ciclo Integrated + suspensão, pode ser necessário reabrir a sessão para
 o KWin voltar a enxergar a GPU NVIDIA antes de usar o MUX dGPU.
+
+**D3cold a quente (2º run, 2026-12-28):** bloqueio/desbloqueio eBPF e negação
+de acesso funcionam, mas **D3cold não é atingido** com `cardwire set integrated`
+em uma sessão já iniciada: `kwin_wayland`, `Xwayland`, `RDD Process`, `systemd`,
+`systemd-logind` e `cardwired` já mantêm `/dev/nvidia0`, `/dev/nvidiactl`,
+`/dev/dri/card0`/`renderD129` abertos, e o eBPF só bloqueia novas aberturas
+(não fecha descritores existentes); a dGPU permanece em `D0`. Para Eco real, o
+cardwire precisa estar em `Integrated` antes do login/boot (modo persistido)
+ou usar `dgpu_disable=1` + reboot. O relatório do laboratório lista os
+processos seguradores a partir do `lsof`.
 
 ## Áudio
 
