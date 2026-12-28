@@ -1,0 +1,194 @@
+PEDIDO FINAL — COLETA DOS PERFIS/LUTs DO GAMEVISUAL NO WINDOWS
+Projeto: central de controle ASUS para Linux — ASUS TUF Gaming F15 FX507VV
+Gerado em: 2026-12-27 (Linux)
+Destino no Windows: C:\Users\turie\Downloads\asus-tuf-mux\data\windows\gamevisual\final\
+
+===============================================================================
+0. CONTEXTO
+===============================================================================
+A coleta anterior (data\windows\) foi concluída e conferida: 267 arquivos,
+manifesto com SHA-256 267/267 OK, modo original restaurado, sem mexer em
+GPU/MUX/energia. O mecanismo do GameVisual foi identificado:
+  Armoury Crate / Fn+V -> ASUS System Control Interface / AsusOptimization ->
+  AsusSplendid.exe -> AsusCCT / AsusSplendid / AsusColorKernel / AsusICM ->
+  Intel CUI/IGCL + mscms/ICC + LUTs por modo.
+
+O QUE FALTOU: o motor AsusSplendid.exe recusou aplicar qualquer modo porque os
+ativos de cor específicos do FX507VV NÃO estavam presentes:
+  C:\ProgramData\ASUS\GameVisual\FX507VV_8086_E5090B68.icm  (ICMExist=NO)
+e a pasta C:\ProgramData\ASUS\GameVisual\ não existia. Conferi também o disco
+Windows montado no Linux: realmente não há GameVisual, ICM do painel, pacote
+B9ECED6F.GameVisual nem os .bin por modo (Racing.bin, Scenery.bin,
+RTS_RPG.bin, FPS.bin, Cinema.bin) em nenhum dos locais usuais.
+
+Eu localizei e baixei no Linux o pacote OFICIAL da ASUS citado pelo G-Helper:
+  URL: https://dlcdn-rogboxbu1.asus.com/pub/ASUS/APService/Gaming/SYS/ROGS/14068-QO62TU-b6aadf3d84f816a42f111649bb1381ae.zip
+  Tamanho: 31.857 bytes
+  SHA-256: a0109b79e7657475c6632c575b78380f9b2a33da04b8a4f7c127abb924eb6489
+  Conteúdo: ConfigInstaller.xml + 12 perfis .icm; NÃO contém .bin por modo.
+  Perfil do painel real (Intel UHD + BOE0B68): FX507VV_8086_E5090B68.icm
+    (2.504 bytes, ICC v2.2, ASUS_FX507VV_8086_E5090B68, "Calibrate by ACMP V2.3.0")
+    SHA-256: a32f2dd85cec25ca31efcaef7da7dbea44d4a30265c8ceffe50aa42b8a7b058e
+  Variante NVIDIA: FX507VV_10DE_E5090B68.icm
+    SHA-256: 9e7af3aa55c7f49f33c9d044a5a44600ab9f5224e54c42b24e12bfa48391e2ee
+O zip e os ICMs já estão em:
+  data\windows\gamevisual\official-asus-cdn\
+(se a pasta não existir no Windows, baixar da URL acima e conferir o SHA-256).
+
+OBJETIVO DESTA COLETA: instalar os ativos oficiais do GameVisual no
+ProgramData\ASUS\GameVisual, fazer o motor aplicar cada modo e capturar a
+LUT/transformação de cor REAL de cada modo (via Intel IGCL e/ou evidências
+equivalentes), para reproduzirmos no Linux via ICC/LUT do KWin.
+
+===============================================================================
+1. AUTORIZAÇÃO E REGRAS DE SEGURANÇA
+===============================================================================
+ÚNICA ESCRITA NO SISTEMA AUTORIZADA NESTA ETAPA:
+  - criar/extrair C:\ProgramData\ASUS\GameVisual\ com o conteúdo do pacote
+    oficial acima (os 12 .icm + ConfigInstaller.xml);
+  - o próprio motor AsusSplendid pode gravar seu INI/arquivos e associar ICCs
+    pelo Windows durante os testes;
+  - se necessário, criar backups em data\windows\gamevisual\final\backup\;
+  - opcionalmente (somente se indispensável para capturar a LUT) habilitar
+    temporariamente a chave de debug do Splendid e restaurá-la ao final —
+    registrar valores antigos e novos.
+NÃO É PERMITIDO:
+  - alterar GPU Mode / MUX / Armoury Crate GPU Power Saving, plano de energia,
+    fonte, brilho, resolução, HDR, Night Light;
+  - instalar/desinstalar apps, drivers, BIOS/EC, atualizar Windows ou baixar
+    ferramentas duvidosas (o zip oficial da ASUS acima é permitido);
+  - editar kernel/, bin/, docs/, README.md, systemd/ ou código do projeto;
+  - alterar serviços/registro fora do necessário para o teste de cor;
+  - mexer em monitores externos (manter o interno como único ativo; sem
+    monitor externo conectado);
+  - coletar senhas, tokens, chaves ou dados de conta.
+- Backup antes: salvar cópia de
+  C:\ProgramData\ASUS\ASUS System Control Interface\AsusOptimization\Splendid\turie_my_sp_data.sys
+  e, se por acaso existir, de eventual C:\ProgramData\ASUS\GameVisual existente.
+- Estado original conhecido: Mode=11 (Default), EyeCareLevel=2,
+  ColorTemperature=50, ColorSpaceMode=0, ICMExist=NO.
+- Ao final, restaurar o modo original (17 0 2 + 11 0 50), confirmar INI/gamma
+  e documentar o que ficou instalado (pretendemos manter a pasta oficial
+  C:\ProgramData\ASUS\GameVisual\ de ~32 KB, pois são só os perfis de cor).
+
+===============================================================================
+2. PASSO A PASSO
+===============================================================================
+2.1. Preparar os ativos oficiais
+- Conferir o SHA-256 do zip e extrair TODO o conteúdo para
+  C:\ProgramData\ASUS\GameVisual\ (o arquivo FX507VV_8086_E5090B68.icm deve
+  ficar exatamente nesse caminho). Manter os nomes originais; não renomear.
+- Conferir a existência/tamanho/hash dos arquivos extraídos e listar a pasta.
+- Copiar o zip e os arquivos extraídos para
+  data\windows\gamevisual\final\official-assets\ (com SHA-256).
+- Não copiar os .icm para System32\spool\drivers\color manualmente; deixar o
+  motor/mcsms fazer o que precisar.
+
+2.2. Fazer o motor reconhecer os ativos
+- Motor: C:\Windows\System32\DriverStore\FileRepository\
+  asussci2.inf_amd64_9dcdc4a5c38592f7\ASUSOptimization\AsusSplendid.exe
+  (rodar com working directory = essa pasta, como na coleta anterior).
+- Interface CLI conhecida (G-Helper / VisualControl.cs):
+    AsusSplendid.exe <mode_id> 0 <param>
+    ex.: 11 0 50 (Default), 21 0 50 (Racing), 17 0 2/4 (Eyecare).
+- Fazer um "Init" se necessário (G-Helper usa `AsusSplendid.exe 10` e, às
+  vezes, `10 4`), depois repetir o Default `11 0 50`.
+- Verificar no INI (turie_my_sp_data.sys) e no stdout:
+  ICMExist/ICMEXIST2 = YES?; ainda aparece "ICM file not exist" (exit 4)?
+- Se continuar recusando: verificar permissões/caminho, tentar reiniciar o
+  Windows uma vez (os serviços ASUS podem ter cacheado ICMExist=NO no boot)
+  e repetir o teste. Se mesmo assim recusar, NÃO inventar arquivos; registrar
+  o erro, stdout/exit, conteúdo do INI e parar (entregar o que conseguiu).
+- Registrar em data\windows\gamevisual\final\init-test.txt.
+
+2.3. Capturar cada modo (somente se o motor aceitar/aplicar)
+Modos a testar (IDs do motor):
+  Default 11 0 50
+  Racing 21 0 50
+  Scenery 22 0 50
+  RTS/RPG 23 0 50
+  FPS 24 0 50
+  Cinema 25 0 50
+  Vivid 13 0 50
+  Eyecare 17 0 1 / 17 0 2 / 17 0 4 (capturar pelo menos 2 e 4)
+  Extras opcionais: Reading 212 0 2 50; Disabled 18 2
+Sequência: capturar original -> para cada modo restaurar Default 11 0 50 ->
+aplicar o modo -> aguardar ~2 s -> capturar -> próximo; ao final restaurar
+17 0 2 e 11 0 50 e capturar "restored".
+
+Para CADA modo salvar em data\windows\gamevisual\final\<modo>\:
+  a) splendid-call.json: args, exe, working dir, exit code, stdout, stderr,
+     tempo.
+  b) splendid-state.json: INI inteiro (ou chaves relevantes: Mode,
+     EyeCareLevel, ColorTemperature, ColorSpaceMode, ICMExist, ICMEXIST2,
+     IcmFilename, versão).
+  c) gamma-ramp.json: leitura via GetDeviceGammaRamp (3x256 uint16) + SHA-256
+     (só leitura; NÃO chamar SetDeviceGammaRamp).
+  d) igcl-pixeltx/ — PRINCIPAL ALVO:
+     capturar a configuração/LUT de transformação de pixels do Intel IGCL
+     (ControlLib.dll do driver Intel, via API pública IGCL:
+     ctlInit, ctlEnumerateDevices, ctlEnumerateDisplayOutputs,
+     ctlGetDisplayProperties, ctlPixelTransformationGetConfig).
+     - Consultar a query de configuração atual/capacidades e os blocos 1D LUT /
+       3D LUT (ctl_pixtx_pipe_get_config_t; ver Intel
+       drivers.gpu.control-library, Samples/Color_Samples/Color_Sample_App.cpp).
+     - Salvar os valores brutos das LUTs/curvas e um JSON legível (block type,
+       número de amostras, valores R/G/B ou matriz/offset/scale, etc.) por modo.
+     - Capturar também, se acessível, a gamma ramp do Intel CUI
+       (o motor menciona "SetIntelGammaRampByDeviceName - GetGammaRamp").
+     - Se for necessário compilar um utilitário pequeno para chamar a IGCL,
+       usar somente o SDK/header público da Intel e a ControlLib.dll já
+       instalada; não instalar nada permanentemente; salvar o código em
+       data\windows\gamevisual\final\igcl-helper\.
+     - Se a IGCL não expuser a LUT (retornar erro/sem alteração), registrar
+       exatamente o resultado e tentar a alternativa (item e/f).
+  e) impressão digital de arquivos/registro/ICC:
+     - listar e hash de C:\ProgramData\ASUS\GameVisual (todos os arquivos,
+       inclusive .bin/novos arquivos criados pelo motor) e copiar os arquivos
+       novos/pequenos para <modo>\programdata-gamevisual\;
+     - registry-diff.json vs baseline (HKCU/HKLM ASUS, GameVisual, Splendid,
+       ICM/ProfileAssociations, chaves de cor NVIDIA/Intel);
+     - registry-icm.reg e cópia de qualquer ICC/ICM novo em
+       C:\Windows\System32\spool\drivers\color ou perfil associado;
+     - screenshot do desktop/teste (referência).
+  f) opcional para diagnóstico: se as LUTs não aparecerem por IGCL, habilitar
+     temporariamente a chave de debug do Splendid (procurar
+     "SplendidDebug"/"SplendidDebugFile" em HKCU/HKLM Software\ASUS; fazer
+     backup do valor, apontar para data\windows\gamevisual\final\logs\ e
+     capturar o log por modo; restaurar o valor original no final). Registrar
+     no relatório.
+- Salvar tambem, em data\windows\gamevisual\final\restored\:
+  restoration-check.json (compara INI/gamma com original; deve voltar a
+  Mode=11, EyeCareLevel=2, ColorTemperature=50, ColorSpaceMode=0).
+
+2.4. Resumo e entrega
+- data\windows\gamevisual\final\modes-lut.json: tabela por modo com:
+  cmd/exit, ICMExist, se o modo aplicou (diferença detectada), onde está a
+  LUT (arquivo/nomes), hash do gamma, mudança de ICC/registro/arquivos.
+- data\windows\gamevisual\final\mechanism-analysis-update.txt: explicar qual
+  caminho foi realmente usado (Intel IGCL pixel transformation? CUI gamma?
+  ICC? LUT por modo? .bin gerado?), quais dados o Linux precisa e se a LUT
+  capturada é suficiente para reproduzir o modo via ICC/LUT do KWin.
+- data\windows\gamevisual\final\README.txt e manifest.json (todos os arquivos
+  com tamanho e SHA-256), listando o que não foi possível coletar e por quê.
+- Se o motor continuar recusando depois dos ativos oficiais, registrar
+  claramente: continuamos sem LUTs por modo; entregar os arquivos oficiais e
+  os logs/erros.
+
+===============================================================================
+3. REFERÊNCIAS RÁPIDAS
+===============================================================================
+- Splendid engine: AsusSplendid.exe 2.1.57.0 em
+  C:\Windows\System32\DriverStore\FileRepository\asussci2.inf_amd64_9dcdc4a5c38592f7\ASUSOptimization\
+- G-Helper (referência de CLI/IDs): app/Display/VisualControl.cs e
+  app/Display/ColorProfileHelper.cs (github.com/seerge/g-helper); o pacote
+  oficial do FX507VV é o 14068-QO62TU-...zip indicado acima.
+- Intel IGCL: github.com/intel/drivers.gpu.control-library —
+  include/igcl_api.h; Samples/Color_Samples/Color_Sample_App.cpp;
+  função ctlPixelTransformationGetConfig (ctl_pixtx_pipe_get_config_t).
+- ControlLib.dll instalada em DriverStore\...\iigd_dch.inf_amd64_*/ (usar a
+  que corresponde ao driver Intel atual 32.0.101.6790).
+- Modos/IDs já confirmados por G-Helper e pela coleta anterior: 11 Default,
+  21 Racing, 22 Scenery, 23 RTS/RPG, 24 FPS, 25 Cinema, 13 Vivid, 17 Eyecare,
+  18 Disabled, 212 Reading, 10 Init.
+- Dados anteriores desta coleta: data\windows\gamevisual\ (original/, etc.).
