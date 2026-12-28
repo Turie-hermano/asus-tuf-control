@@ -47,8 +47,8 @@ FX507VV, as travas de segurança, os scripts e a documentação estão na branch
 | GameVisual Linux (`bin/asustuf-gamevisual`) | **9/9 modos aplicados no iGPU** via KWin 6.8 ICC/vcgt + KMS `GAMMA_LUT` (1024 entradas, sem shadow buffer); restauração do `kwinoutputconfig.json` confirmada; MUX dGPU a validar no laboratório |
 | Áudio (`asustufd` + Easy Effects) | Presets Dolby e microfone listados/carregados via D-Bus; bypass global testado; autoload exibido |
 | Daemon/helper/UI | `asustufd` D-Bus e `asustuf-helper` compilados e testados como usuário; UI Qt6/QML+Kirigami carrega e renderiza (offscreen) |
-| `cardwire` (eBPF) | Pacote CachyOS 0.12.5-1 disponível; validação de D3cold/suspensão no FX507VV fica para o laboratório noturno |
-| Laboratório noturno (`bin/asustuf-night-lab`) | Pronto: 17 fases, 3 ciclos MUX, 3 ciclos cardwire, 7 suspensões com RTC, delays de 15–38 min, limpeza/restauração e relatório |
+| `cardwire` (eBPF) | 1º run: bloqueio/desbloqueio eBPF e acesso negado OK; D3cold não foi medido corretamente (eBPF bloqueia o sysfs do lab) — corrigido para ler via daemon; novo run mede D3cold real e suspensão com dGPU bloqueada |
+| Laboratório noturno (`bin/asustuf-night-lab`) | Revisado após o 1º run: 17 fases, MUX/GameVisual antes do cardwire, delays de ~10 min (9–11 min), validação de saída KWin/NVIDIA com retorno emergencial, 5 suspensões (dGPU MUX desativada por padrão), inibição de tela/brilho, D3cold via daemon, relatório parcial |
 
 Resultado relevante do preflight (`data/linux/preflight-pass-cachyos.log`):
 
@@ -95,19 +95,28 @@ Laboratório noturno (uma noite inteira, com root apenas dentro do script):
 # dependência do sistema que ainda não está instalada (o night-run instala sozinho se faltar)
 sudo pacman -S --needed --noconfirm cardwire
 
-# comando único: instala o que faltar, compila, roda self-test e inicia o laboratório
+# comando único (padrão: 4 h; com os intervalos de ~10 min a bateria de testes cabe em ~4 h)
+./bin/asustuf-night-run
+# equivalente explícito:
+./bin/asustuf-night-run --hours 4
+# se quiser as mesmas fases + ~4 h de soak final (checagens a cada 5 min):
 ./bin/asustuf-night-run --hours 8
 ```
 
-O laboratório testa `cardwire` (bloqueio/desbloqueio, D3cold, suspensão com
-dGPU bloqueada), MUX ao vivo (3 ciclos iGPU→dGPU→iGPU com GameVisual no caminho
-dGPU), os 9 modos GameVisual no iGPU, 7 suspensões/acordar com RTC (2 com dGPU
-bloqueada, 2 no MUX dGPU, 3 em Hybrid), daemon/helper/áudio/política simulada e
-saúde contínua, com esperas de 15–38 min entre fases e soak final. Não altera
-configuração permanente e restaura tudo no fim. Logs e relatório:
+O laboratório testa, em sessão limpa, MUX ao vivo (até 3 ciclos
+iGPU→dGPU→iGPU com validação real de saída no KWin + `nvidia-smi
+display_active` e retorno emergencial automático em falha) e GameVisual no
+caminho dGPU; os 9 modos GameVisual no iGPU; 5 suspensões/acordar com RTC (2 com
+dGPU bloqueada, 3 em Hybrid/iGPU; suspensão no MUX dGPU desativada por padrão
+devido a Xid 31/154 no 1º run); depois `cardwire` (bloqueio/desbloqueio, D3cold
+medido via daemon, acesso negado) por último; daemon/helper/áudio/política
+simulada e saúde contínua. As esperas são de **~10 min** (9–11 min, nunca mais
+de 11 min); com `--hours 4` termina em ~4 h, com `--hours 8` o restante é soak
+final. Relatório parcial é reescrito a cada fase. Não altera configuração
+permanente e restaura tudo no fim. Logs e relatório:
 `/var/log/asustuf-lab/latest/report.md`. Veja
-[docs/laboratorio-noturno.md](docs/laboratorio-noturno.md) e
-[docs/software.md](docs/software.md).
+[docs/laboratorio-noturno.md](docs/laboratorio-noturno.md) (inclui o
+diagnóstico do 1º run) e [docs/software.md](docs/software.md).
 
 > O laboratório **não** testa a transição física AC↔bateria (exige desligar o
 > carregador) nem injeta falha artificial no RM do MUX; esses pontos estão

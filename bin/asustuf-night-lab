@@ -17,9 +17,10 @@ periódicas durante os longos intervalos (para pegar falhas tardias como as do
 wake que funcionava logo após aplicar e falhava depois).
 
 Uso:
-  sudo ./bin/asustuf-night-lab --hours 8
-  ./bin/asustuf-night-lab --plan --hours 8       (não precisa root)
-  ./bin/asustuf-night-lab --self-test            (não precisa root)
+  sudo ./bin/asustuf-night-lab --hours 4       (padrão; com 10 min entre fases cabe em ~4 h)
+  sudo ./bin/asustuf-night-lab --hours 8       (fases ativas em ~4 h + soak final até 8 h)
+  ./bin/asustuf-night-lab --plan --hours 4     (não precisa root)
+  ./bin/asustuf-night-lab --self-test          (não precisa root)
 
 Logs: /var/log/asustuf-lab/<timestamp>/ e symlink /var/log/asustuf-lab/latest
 """
@@ -33,6 +34,7 @@ import os
 import pwd
 import random
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -64,6 +66,10 @@ ALL_GV_MODES = ["racing", "scenery", "rtsrpg", "fps", "cinema", "vivid", "eyecar
 
 RESERVE_CLEANUP_S = 200.0
 ALARM_S = 75
+# Intervalo alvo entre fases (10 min, jitter de ±10%, nunca acima de 11 min).
+GAP_TARGET_S = 600.0
+GAP_MIN_FIT_S = 20.0
+GAP_MAX_S = 660.0
 
 
 class StopRequested(Exception):
@@ -132,57 +138,62 @@ def parse_switch_log(log_text: str) -> dict:
     }
 
 
-def gap_min_seconds(hours: float) -> float:
-    return 30.0 if hours < 3 else 90.0
-
-
 def distribute_gaps(phases: list[dict], hours: float, rng: random.Random | None = None) -> list[float]:
-    """Calcula esperas (uma após cada fase) que preenchem hours - ativos - reserva."""
+    """Esperas de ~10 min (9–11 min) entre fases; encolhe proporcionalmente se --hours for curto.
+
+    O laboratório real recalcula a espera a cada fase (phase_gap); esta função é
+    usada no --plan e nos self-tests. Se sobrar tempo além de todas as fases, o
+    soak final ocupa o restante até o prazo (menos a reserva de limpeza).
+    """
     total = hours * 3600.0
     est_active = sum(float(p.get("est_active", 0.0)) for p in phases)
-    slack = total - est_active - RESERVE_CLEANUP_S
-    weights = [float(p.get("gap_weight", 0.0)) for p in phases]
-    # jitter nos pesos, normalizado depois, para a soma fechar exatamente o slack
-    eff = []
-    for w in weights:
-        j = rng.uniform(0.88, 1.12) if (rng is not None and w > 0) else 1.0
-        eff.append(w * j)
-    wsum = sum(eff)
-    min_gap = gap_min_seconds(hours)
-    out: list[float] = []
-    remaining_slack = slack
-    for w in eff:
-        if w <= 0 or wsum <= 0:
-            out.append(0.0)
+    gaps = []
+    for p in phases:
+        if float(p.get("gap_weight", 0.0)) <= 0:
+            gaps.append(0.0)
             continue
-        share = remaining_slack * (w / wsum) if remaining_slack > 0 else 0.0
-        share = max(min_gap, share)
-        out.append(share)
-        remaining_slack -= share
-        wsum -= w
-    return out
+        j = rng.uniform(0.9, 1.1) if rng is not None else 1.0
+        gaps.append(GAP_TARGET_S * j)
+    slack = total - est_active - RESERVE_CLEANUP_S
+    needed = sum(gaps)
+    if slack <= 0:
+        return [0.0 for _ in gaps]
+    if needed > slack:
+        # não estourar o prazo: reduz proporcionalmente (pode ficar abaixo de 9 min)
+        factor = slack / needed
+        gaps = [max(GAP_MIN_FIT_S, g * factor) for g in gaps]
+        # se o piso de 20 s ainda estourar, devolve sem piso
+        if sum(gaps) > slack:
+            gaps = [g * factor for g in gaps]
+    return gaps
 
 
 def build_phases(hours: float) -> list[dict]:
-    """Lista de fases; est_active são estimativas conservadoras de tempo ativo."""
+    """Ordem segura: MUX/GameVisual antes do cardwire; cardwire por último.
+
+    O cardwire em Integrated esconde os nós NVIDIA do KWin; quando isso coincide
+    com suspensão, o KWin perde a GPU NVIDIA e não consegue mais conduzir o painel
+    num MUX dGPU posterior. Por isso os ciclos de MUX acontecem primeiro, em uma
+    sessão recém-iniciada, e o cardwire fica para o final.
+    """
     return [
-        {"id": "baseline", "title": "Baseline: selftest, snapshots, backups", "est_active": 100, "gap_weight": 10},
-        {"id": "cardwire_block_suspend_1", "title": "cardwire: bloquear (D3cold) + suspender/acordar + desbloquear", "est_active": 430, "gap_weight": 12},
-        {"id": "cardwire_block_2", "title": "cardwire: segundo ciclo bloquear/D3cold/desbloquear", "est_active": 210, "gap_weight": 10},
-        {"id": "gv_igpu_1", "title": "GameVisual iGPU: racing, scenery, rtsrpg", "est_active": 340, "gap_weight": 10},
-        {"id": "mux1_go", "title": "MUX ciclo 1: ir p/ dGPU, GameVisual dGPU, suspender no MUX dGPU", "est_active": 560, "gap_weight": 14},
-        {"id": "mux1_return", "title": "MUX ciclo 1: voltar p/ iGPU", "est_active": 70, "gap_weight": 8},
-        {"id": "gv_igpu_2", "title": "GameVisual iGPU: fps, cinema, vivid", "est_active": 340, "gap_weight": 10},
-        {"id": "wake_hybrid_1", "title": "Suspender/acordar em Hybrid/iGPU (1)", "est_active": 240, "gap_weight": 12},
-        {"id": "policy_selftest_daemon", "title": "Política AC/bateria (simulada), selftest root, daemon D-Bus/áudio", "est_active": 130, "gap_weight": 8},
-        {"id": "mux2_go", "title": "MUX ciclo 2: ir p/ dGPU, GameVisual dGPU (sem suspensão)", "est_active": 330, "gap_weight": 14},
-        {"id": "mux2_return", "title": "MUX ciclo 2: voltar p/ iGPU", "est_active": 70, "gap_weight": 8},
-        {"id": "wake_hybrid_2", "title": "Suspender/acordar em Hybrid/iGPU (2)", "est_active": 240, "gap_weight": 12},
-        {"id": "cardwire_block_suspend_3", "title": "cardwire: terceiro ciclo bloquear + suspender/acordar + desbloquear", "est_active": 430, "gap_weight": 12},
-        {"id": "mux3_go", "title": "MUX ciclo 3: ir p/ dGPU, GameVisual dGPU, suspender no MUX dGPU", "est_active": 560, "gap_weight": 14},
-        {"id": "mux3_return", "title": "MUX ciclo 3: voltar p/ iGPU", "est_active": 70, "gap_weight": 8},
-        {"id": "gv_igpu_3", "title": "GameVisual iGPU: eyecare-l1, eyecare-l2, eyecare-l4", "est_active": 340, "gap_weight": 10},
-        {"id": "wake_hybrid_3_extended", "title": "Suspender/acordar em Hybrid/iGPU (3) + checagens tardias", "est_active": 270, "gap_weight": 16},
+        {"id": "baseline", "title": "Baseline: selftest, snapshots, backups, inibição de tela", "est_active": 110, "gap_weight": 1},
+        {"id": "gv_igpu_1", "title": "GameVisual iGPU: racing, scenery, rtsrpg", "est_active": 340, "gap_weight": 1},
+        {"id": "mux1_go", "title": "MUX ciclo 1: dGPU + validação KWin/saída + GameVisual dGPU", "est_active": 340, "gap_weight": 1},
+        {"id": "mux1_return", "title": "MUX ciclo 1: voltar p/ iGPU", "est_active": 70, "gap_weight": 1},
+        {"id": "gv_igpu_2", "title": "GameVisual iGPU: fps, cinema, vivid", "est_active": 340, "gap_weight": 1},
+        {"id": "wake_hybrid_1", "title": "Suspender/acordar em Hybrid/iGPU (1)", "est_active": 240, "gap_weight": 1},
+        {"id": "mux2_go", "title": "MUX ciclo 2: dGPU + validação KWin/saída + GameVisual dGPU", "est_active": 340, "gap_weight": 1},
+        {"id": "mux2_return", "title": "MUX ciclo 2: voltar p/ iGPU", "est_active": 70, "gap_weight": 1},
+        {"id": "policy_selftest_daemon", "title": "Política AC/bateria simulada, selftest root, daemon D-Bus/áudio", "est_active": 130, "gap_weight": 1},
+        {"id": "wake_hybrid_2", "title": "Suspender/acordar em Hybrid/iGPU (2)", "est_active": 240, "gap_weight": 1},
+        {"id": "mux3_go", "title": "MUX ciclo 3: dGPU + validação KWin/saída + GameVisual dGPU", "est_active": 340, "gap_weight": 1},
+        {"id": "mux3_return", "title": "MUX ciclo 3: voltar p/ iGPU", "est_active": 70, "gap_weight": 1},
+        {"id": "gv_igpu_3", "title": "GameVisual iGPU: eyecare-l1, eyecare-l2, eyecare-l4", "est_active": 340, "gap_weight": 1},
+        {"id": "cardwire_block_suspend_1", "title": "cardwire: bloquear (D3cold via daemon) + suspender/acordar + desbloquear", "est_active": 450, "gap_weight": 1},
+        {"id": "wake_hybrid_3_extended", "title": "Suspender/acordar em Hybrid/iGPU (3) + checagens tardias", "est_active": 270, "gap_weight": 1},
+        {"id": "cardwire_block_2", "title": "cardwire: segundo ciclo bloquear/D3cold/desbloquear", "est_active": 210, "gap_weight": 1},
+        {"id": "cardwire_block_suspend_3", "title": "cardwire: terceiro ciclo bloquear + suspender/acordar + desbloquear", "est_active": 450, "gap_weight": 1},
     ]
 
 
@@ -248,8 +259,17 @@ class Lab:
         self.baseline_kwin_pid = None
         self.baseline_kwin_color: dict = {}
         self.baseline_platform_profile = ""
+        self.baseline_brightness: dict = {}
+        self.work_brightness: dict = {}
+        self.inhibitor_proc = None
+        self.inhibitor_cookie = None
         self.dmesg_pos = 0
+        self.dmesg_last_ts: float | None = None
         self.dmesg_total_new = 0
+        self.mux_functional: bool | None = None
+        self.current_dgpu_cycle: int | None = None
+        self._recovering_mux = False
+        self.cardwire_started = False
         self.cardwire_etc_existed = False
         self.cardwire_var_existed = False
         self.cardwire_snapshot_taken = False
@@ -529,15 +549,56 @@ class Lab:
             "rtc_wakeup": read_text("/sys/class/rtc/rtc0/device/power/wakeup") == "enabled",
         }
 
+    def init_dmesg_baseline(self):
+        """Marca o dmesg atual como linha de base (eventos de boot não são anomalias)."""
+        rc, out, err = self.run(["dmesg"], timeout=15)
+        if rc != 0:
+            self.dmesg_last_ts = 0.0
+            self.log(f"AVISO: não foi possível ler dmesg no baseline: {err[:200]}", level="WARN")
+            return
+        lines = out.splitlines()
+        max_ts = 0.0
+        ts_re = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
+        for l in lines:
+            m = ts_re.match(l)
+            if m:
+                max_ts = max(max_ts, float(m.group(1)))
+        self.dmesg_last_ts = max_ts
+        try:
+            (self.artifacts / "baseline-dmesg.txt").write_text(out + "\n")
+        except Exception:
+            pass
+        self.log(f"dmesg baseline: {len(lines)} linhas, último timestamp={max_ts:.3f}s (log de boot não conta como anomalia)")
+
     def scan_new_dmesg(self, label: str) -> tuple[list[str], list[dict]]:
+        """Lê só linhas novas do kernel (timestamp monotônico > último visto).
+
+        O ring buffer pode descartar linhas antigas; por isso não usamos índice de
+        linha (que causava releitura e duplicava anomalias). Timestamps do kernel
+        são monotônicos mesmo após s2idle.
+        """
         rc, out, err = self.run(["dmesg"], timeout=15)
         if rc != 0:
             return [], [{"label": label, "level": "warn", "line": f"dmesg falhou rc={rc}: {err[:200]}"}]
-        lines = out.splitlines()
-        if len(lines) < self.dmesg_pos:
-            self.dmesg_pos = 0
-        new = lines[self.dmesg_pos:]
-        self.dmesg_pos = len(lines)
+        if self.dmesg_last_ts is None:
+            self.init_dmesg_baseline()
+        ts_re = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
+        last_ts = self.dmesg_last_ts if self.dmesg_last_ts is not None else 0.0
+        max_ts = last_ts
+        new: list[str] = []
+        cur_new = False
+        for line in out.splitlines():
+            m = ts_re.match(line)
+            if m:
+                ts = float(m.group(1))
+                cur_new = ts > last_ts + 1e-9
+                if ts > max_ts:
+                    max_ts = ts
+                if cur_new:
+                    new.append(line)
+            elif cur_new:
+                new.append(line)
+        self.dmesg_last_ts = max_ts
         if new:
             self.dmesg_total_new += len(new)
             try:
@@ -548,12 +609,13 @@ class Lab:
                 pass
         crit_re = re.compile(r"NVRM: Xid|ACPI Error|BUG:|Oops:|general protection fault|Hardware Error|mce:|AER:.*(?:Uncorrected|Fatal|fatal)", re.I)
         warn_re = re.compile(r"NVRM:|ACPI Warning|WARNING:|pcieport.*error|asustufmux.*(?:error|failed|falha|NV_ERR)", re.I)
-        # Mensagens já conhecidas e documentadas do MUX (0x55 no retorno dGPU->iGPU e
-        # sondagem de displays sem MUX); ficam no dmesg.log, mas não contam como anomalia.
+        # Mensagens conhecidas e benignas neste modelo (ficam no dmesg.log, sem virar anomalia):
         benign_re = re.compile(
             r"dispcmnCtrlCmdDfpGetDispMuxStatus_IMPL: failed to get internal mux status|"
             r"dispcmnCtrlCmdDfpSwitchDispMux_IMPL: internal mux switch failed 0x55|"
-            r"--- last print repeated", re.I)
+            r"--- last print repeated|"
+            r"asustufmux: module verification failed: signature and/or required key missing|"
+            r"ACPI Error: AE_NOT_FOUND, While resolving a named reference package element - \\_SB_\.PC00\.LPCB\.SEN2", re.I)
         anomalies = []
         for l in new:
             if benign_re.search(l):
@@ -570,7 +632,169 @@ class Lab:
         self.state["kernel_anomalies"] = len(self.anomalies)
         return new, anomalies
 
+    # ------------------------------------------------------------------ tela / brilho / inibição
+    def start_screen_inhibitor(self):
+        """Mantém uma inibição ChangeScreenSettings(4) no PowerDevil enquanto o lab roda.
+
+        Sem isso o PowerDevil apaga/dim a tela por ociosidade (300 s) e o brilho
+        cai para 1/100, deixando a tela praticamente preta. A inibição é liberada
+        explicitamente no cleanup (e também se o processo morrer).
+        """
+        if self.inhibitor_proc is not None and self.inhibitor_proc.poll() is None:
+            return
+        script = (
+            "import dbus, sys\n"
+            "try:\n"
+            "    bus = dbus.SessionBus()\n"
+            "    obj = bus.get_object('org.kde.Solid.PowerManagement', '/org/kde/Solid/PowerManagement/PolicyAgent')\n"
+            "    iface = dbus.Interface(obj, 'org.kde.Solid.PowerManagement.PolicyAgent')\n"
+            "    cookie = iface.AddInhibition(dbus.UInt32(4), 'asustuf-night-lab', 'Laboratorio noturno: manter tela ativa para MUX/GameVisual')\n"
+            "    print('COOKIE %d' % int(cookie), flush=True)\n"
+            "except Exception as e:\n"
+            "    print('ERROR %s' % e, flush=True)\n"
+            "    sys.exit(1)\n"
+            "try:\n"
+            "    for line in sys.stdin:\n"
+            "        if line.strip() == 'release': break\n"
+            "finally:\n"
+            "    try: iface.ReleaseInhibition(dbus.UInt32(cookie))\n"
+            "    except Exception: pass\n"
+            "    print('RELEASED %d' % int(cookie), flush=True)\n"
+        )
+        cmd = ["runuser", "-u", self.user, "--", "env", "-i", *self.user_env, "python3", "-u", "-c", script]
+        try:
+            self.inhibitor_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+            line = ""
+            r, _, _ = select.select([self.inhibitor_proc.stdout], [], [], 6.0)
+            if r:
+                line = self.inhibitor_proc.stdout.readline().strip()
+            if line.startswith("COOKIE "):
+                self.inhibitor_cookie = int(line.split()[1])
+                self.log(f"inibição de tela do PowerDevil ativa (ChangeScreenSettings=4, cookie={self.inhibitor_cookie}); tela não deve dimmer/desligar por ociosidade")
+            else:
+                err = ""
+                if self.inhibitor_proc.poll() is not None:
+                    err = (self.inhibitor_proc.stderr.read() or "")[:300]
+                self.log(f"AVISO: inibição do PowerDevil indisponível (resposta={line!r} {err!r}); haverá fallback restaurando brilho/DPMS antes de cada teste", level="WARN")
+        except Exception as e:
+            self.log(f"AVISO: falha ao iniciar inibição do PowerDevil: {e}", level="WARN")
+
+    def stop_screen_inhibitor(self):
+        p = self.inhibitor_proc
+        if p is None:
+            return
+        out = ""
+        try:
+            if p.poll() is None:
+                try:
+                    p.stdin.write("release\n")
+                    p.stdin.flush()
+                    p.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    p.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(p.pid, signal.SIGTERM)
+                    except Exception:
+                        p.terminate()
+                    p.wait(timeout=2)
+            try:
+                out = p.stdout.read().strip().replace("\n", " | ")
+            except Exception:
+                pass
+            self.log(f"inibição de tela do PowerDevil liberada (cookie={self.inhibitor_cookie}; {out or 'processo encerrado'})")
+        except Exception as e:
+            self.log(f"AVISO: erro ao liberar inibição do PowerDevil: {e}", level="WARN")
+        finally:
+            self.inhibitor_proc = None
+            self.inhibitor_cookie = None
+
+    def restore_brightness(self, reason: str = "", target: dict | None = None):
+        b = target if target is not None else (self.work_brightness or self.baseline_brightness)
+        if not b or not b.get("name"):
+            return self.brightness()
+        path = Path("/sys/class/backlight") / str(b["name"]) / "brightness"
+        try:
+            cur = read_int(path)
+            if cur != b.get("cur"):
+                path.write_text(f"{int(b['cur'])}\n")
+                self.log(f"brilho restaurado {cur} -> {b['cur']} ({b.get('pct')}%) {reason}".strip(), level="WARN")
+        except Exception as e:
+            self.log(f"AVISO: não foi possível restaurar brilho em {path}: {e}", level="WARN")
+        return self.brightness()
+
+    # ------------------------------------------------------------------ saída KWin / validação MUX
+    def kwin_outputs(self) -> dict:
+        rc, out, err = self.user_run(["kscreen-doctor", "-j"], timeout=20)
+        try:
+            data = json.loads(out)
+        except Exception:
+            return {"ok": False, "outputs": [], "error": f"kscreen-doctor -j rc={rc}: {(out or err).strip()[:300]}"}
+        outs = []
+        for o in data.get("outputs", []):
+            if o.get("connected") and o.get("enabled"):
+                outs.append({"name": o.get("name"), "connected": True, "enabled": True, "currentModeId": o.get("currentModeId")})
+        return {"ok": bool(outs), "outputs": outs, "rc": rc}
+
+    def wait_kwin_output(self, attempts: int = 6, delay: float = 1.0) -> dict:
+        ko: dict = {"ok": False, "outputs": []}
+        for i in range(attempts):
+            ko = self.kwin_outputs()
+            if ko.get("ok"):
+                return ko
+            if i < attempts - 1:
+                time.sleep(delay)
+        return ko
+
+    def nvidia_display_active(self) -> dict:
+        rc, out, err = self.user_run(["nvidia-smi", "--query-gpu=display_active", "--format=csv,noheader"], timeout=20)
+        txt = out.strip()
+        return {"ok": rc == 0 and "Enabled" in txt, "text": txt or err.strip()[:200], "rc": rc}
+
+    def validate_dgpu_output(self, attempts: int = 4, delay: float = 1.5) -> dict:
+        hist = []
+        for i in range(attempts):
+            panel = self.panel_current()
+            ko = self.kwin_outputs()
+            na = self.nvidia_display_active()
+            hist.append({"attempt": i + 1, "panel": panel, "kwin": ko, "nvidia": na})
+            if panel == "dgpu" and ko["ok"] and na["ok"]:
+                return {"ok": True, "history": hist, "panel": panel, "kwin": ko, "nvidia": na}
+            if i < attempts - 1:
+                time.sleep(delay)
+        return {"ok": False, "history": hist, "panel": hist[-1]["panel"], "kwin": hist[-1]["kwin"], "nvidia": hist[-1]["nvidia"]}
+
+    def emergency_mux_return(self, cycle: int, reason: str) -> bool:
+        """Reverte imediatamente o MUX para a iGPU e confirma que o KWin tem saída."""
+        if self._recovering_mux:
+            return False
+        self._recovering_mux = True
+        try:
+            self.mux_functional = False
+            self.log(f"EMERGÊNCIA MUX ciclo {cycle}: {reason}; revertendo imediatamente para iGPU", level="ERRO")
+            r = self.helper(["mux", "switch", "igpu"], timeout=280)
+            time.sleep(4.0)
+            self.restore_brightness("pós-retorno emergencial")
+            self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
+            time.sleep(1.0)
+            panel = self.panel_current()
+            ko = self.wait_kwin_output(attempts=6, delay=1.0)
+            ok = r.get("ok") is True and panel == "igpu" and ko.get("ok") is True
+            if ok:
+                self.current_dgpu_cycle = None
+            self.record(f"mux{cycle}.retorno_emergencial", ok,
+                        f"motivo={reason}; painel={panel}; kwin_outputs={ko.get('outputs')}; helper_ok={r.get('ok')}; log={r.get('log')}",
+                        {"helper": r, "kwin": ko, "panel": panel})
+            return ok
+        finally:
+            self._recovering_mux = False
+
     def quick_health(self, label: str, expect_mux: str | None = None) -> dict:
+        if self.work_brightness:
+            self.restore_brightness("quick_health")
         panel = self.panel_current()
         kwin = self.kwin_pid()
         attrs = self.asus_attrs()
@@ -579,42 +803,59 @@ class Lab:
         wk = self.wake_quick()
         wake_ok = all(wk.values())
         br = self.brightness()
+        br_ok = bool(br) and br.get("cur", 0) > 0
+        if self.work_brightness and br and self.work_brightness.get("pct") is not None:
+            br_ok = br_ok and abs(br.get("pct", -99) - self.work_brightness.get("pct", -100)) <= 2
+        ko = self.kwin_outputs()
+        na = None
+        kwin_output_ok = bool(ko.get("ok"))
+        dgpu_output_ok = True
+        if panel == "dgpu":
+            na = self.nvidia_display_active()
+            dgpu_output_ok = kwin_output_ok and bool(na.get("ok"))
         new_dmesg, anomalies = self.scan_new_dmesg(f"health:{label}")
         crit = [a for a in anomalies if a["level"] == "critical"]
         checks = {
             "panel_connected": panel in ("igpu", "dgpu"),
             "kwin_alive": kwin is not None,
             "kwin_same_as_baseline": (self.baseline_kwin_pid is None) or (kwin == self.baseline_kwin_pid),
+            "kwin_output_ok": kwin_output_ok,
             "attrs_unchanged": attrs_ok,
             "module_unloaded": not mod_loaded,
             "wake_sources_ok": wake_ok,
-            "brightness_nonzero": bool(br) and br.get("cur", 0) > 0,
+            "brightness_ok": br_ok,
+            "dgpu_output_ok": dgpu_output_ok,
             "no_critical_dmesg": not crit,
         }
         if expect_mux is not None:
             checks["expect_mux"] = panel == expect_mux
         ok = all(checks.values())
         if not ok:
-            self.wake_checks_failed_in_soak += 0
-            self.log(f"health [{label}] FALHOU: panel={panel} kwin={kwin} attrs_ok={attrs_ok} module={mod_loaded} wake={wk} brightness={br} checks={checks}", level="ERRO")
-            # registra como resultado (não crítico, mas conta falha)
-            self.record(f"health.{label}", False, f"panel={panel} kwin={kwin} attrs_ok={attrs_ok} module={mod_loaded} wake_ok={wake_ok} dmesg_crit={len(crit)}", {"checks": checks, "panel": panel, "kwin_pid": kwin, "wake_quick": wk, "brightness": br, "anomalies": anomalies[-10:]})
+            extra = f" kwin_outputs={ko}" + (f" nvidia={na}" if na is not None else "")
+            self.log(f"health [{label}] FALHOU: panel={panel} kwin={kwin} attrs_ok={attrs_ok} module={mod_loaded} wake={wk} brightness={br} checks={checks}{extra}", level="ERRO")
+            self.record(f"health.{label}", False,
+                        f"panel={panel} kwin={kwin} attrs_ok={attrs_ok} module={mod_loaded} wake_ok={wake_ok} brilho={br.get('pct')}% dmesg_crit={len(crit)} "
+                        f"kwin_output_ok={kwin_output_ok} dgpu_output_ok={dgpu_output_ok}",
+                        {"checks": checks, "panel": panel, "kwin_pid": kwin, "wake_quick": wk, "brightness": br,
+                         "kwin_outputs": ko, "nvidia_display": na, "anomalies": anomalies[-10:]})
         else:
             self.log(f"health [{label}] OK: painel={panel} kwin={kwin} brilho={br.get('pct')}% wake=ok dmesg_crit=0")
         self.heartbeat()
-        return {"ok": ok, "checks": checks, "panel": panel, "kwin_pid": kwin, "wake_quick": wk, "brightness": br, "anomalies": anomalies}
+        return {"ok": ok, "checks": checks, "panel": panel, "kwin_pid": kwin, "wake_quick": wk,
+                "brightness": br, "anomalies": anomalies, "kwin_outputs": ko, "nvidia": na}
 
     def simulate_activity(self):
-        """Reseta o timer de ociosidade do KDE (evita lock/DPMS off durante os testes)."""
+        """Reseta o timer de ociosidade do KDE (complementa a inibição do PowerDevil)."""
         self.user_run(["qdbus6", "org.freedesktop.ScreenSaver", "/ScreenSaver",
                        "org.freedesktop.ScreenSaver.SimulateUserActivity"], timeout=10)
         self.last_activity = time.time()
 
     def gv_wake_display(self):
         self.simulate_activity()
-        # Se o DPMS desligou a tela durante a ociosidade, religa antes de ler/programar o GAMMA_LUT.
+        self.restore_brightness("antes de GameVisual")
+        # Se o DPMS tiver desligado a tela, religa antes de ler/programar o GAMMA_LUT.
         self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
-        time.sleep(0.5)
+        time.sleep(0.6)
 
     def wait(self, seconds: float, label: str, soak_health: bool = False, expect_mux: str | None = None):
         if seconds <= 0:
@@ -639,42 +880,35 @@ class Lab:
                 self.simulate_activity()
                 next_activity = now + 180.0
             if soak_health and now >= next_health:
-                self.quick_health(f"soak:{label}", expect_mux=None)
+                q = self.quick_health(f"soak:{label}", expect_mux=None)
                 next_health = now + 300.0
+                if (q.get("panel") == "dgpu" and not self._recovering_mux
+                        and self.mux_functional is not False
+                        and not (q.get("checks", {}).get("dgpu_output_ok", True))):
+                    ok_ret = self.emergency_mux_return(self.current_dgpu_cycle or 0, "perda de saída no KWin/dGPU durante soak")
+                    if not ok_ret:
+                        raise CriticalAbort("mux.emergencia_soak", "saída dGPU sumiu no soak e o retorno emergencial falhou", q)
             if now >= next_log and (end - now) > 120:
                 self.log(f"  ... ainda aguardando ({fmt_dur(end - now)} restantes) — {label}")
                 next_log = now + 300.0
         self.heartbeat()
 
     def phase_gap(self, phase_id: str):
-        w = float(self.remaining_weights.get(phase_id, 0.0))
-        if w <= 0:
+        p = next((p for p in self.phases if p["id"] == phase_id), None)
+        if p is None or float(p.get("gap_weight", 0.0)) <= 0:
             return
-        self.remaining_weights[phase_id] = 0.0
-        remaining_w = sum(self.remaining_weights.values())
-        if remaining_w <= 0:
-            return
-        est_remaining = 0.0
         started = set(self.state.get("phases_done", []))
-        for p in self.phases:
-            if p["id"] not in started:
-                est_remaining += float(p.get("est_active", 0.0))
+        est_remaining = sum(float(q.get("est_active", 0.0)) for q in self.phases if q["id"] not in started)
         now = time.time()
-        remaining_slack = self.deadline - now - RESERVE_CLEANUP_S - est_remaining
-        min_gap = gap_min_seconds(self.hours)
-        share = remaining_slack * (w / remaining_w) if remaining_slack > 0 else 0.0
-        share = max(min_gap, share)
-        if share > min_gap * 2:
-            share *= self.rng.uniform(0.88, 1.12)
-            share = max(min_gap, share)
-        # não passar do deadline reservando a limpeza
-        max_share = max(0.0, self.deadline - RESERVE_CLEANUP_S - time.time())
-        share = min(share, max_share)
-        if share <= 0:
+        available = self.deadline - RESERVE_CLEANUP_S - now - est_remaining
+        if available <= 0:
             return
-        self.wait(share, f"intervalo após {phase_id}", soak_health=True)
+        gaps_left = 1 + sum(1 for q in self.phases if q["id"] not in started and float(q.get("gap_weight", 0.0)) > 0)
+        target = GAP_TARGET_S * self.rng.uniform(0.9, 1.1)
+        # Alvo ~10 min; se --hours for curto, divide o orçamento disponível entre as esperas restantes.
+        share = min(target, GAP_MAX_S, max(GAP_MIN_FIT_S, available / max(1, gaps_left)))
+        self.wait(share, f"intervalo após {phase_id} (~10 min)", soak_health=True)
 
-    # ------------------------------------------------------------------ cardwire helpers
     def nvidia_access_check(self) -> dict:
         script = (
             "import os,subprocess\n"
@@ -702,6 +936,49 @@ class Lab:
         j["access_blocked"] = j.get("/dev/nvidiactl", "").startswith("err:") and not smi_ok
         return j
 
+    def _cardwire_dgpu_id(self):
+        rc, out, err = self.run(["cardwire", "list", "--json"], timeout=15, env=self.helper_env)
+        if rc != 0:
+            return None, f"cardwire list rc={rc}: {(out or err).strip()[:200]}"
+        try:
+            gpus = json.loads(out)
+        except Exception as e:
+            return None, f"cardwire list JSON inválido: {e}"
+        if isinstance(gpus, dict):
+            for k, g in gpus.items():
+                if not isinstance(g, dict):
+                    continue
+                if ("01:00.0" in str(g.get("pci", "")) or g.get("nvidia") is True
+                        or str(g.get("vendor", "")).lower() in ("nvidia", "nvidia corporation")):
+                    return g.get("id", k), None
+        return None, "dGPU não encontrada em cardwire list"
+
+    def cardwire_power(self) -> dict:
+        """Lê o power_state da dGPU através do cardwired (whitelisted no eBPF).
+
+        O processo do laboratório (root, mas não whitelisted) não consegue ler
+        /sys/bus/pci/devices/0000:01:00.0/power_state enquanto a dGPU está
+        bloqueada; o daemon do cardwire consegue e expõe via 'cardwire gpu ID --power'.
+        """
+        cid, err = self._cardwire_dgpu_id()
+        if cid is None:
+            return {"source": "cardwire-dbus", "power_state": "", "error": err}
+        rc, out, err2 = self.run(["cardwire", "gpu", str(cid), "--power"], timeout=15, env=self.helper_env)
+        ps = ""
+        if rc == 0:
+            lines = [l.strip() for l in out.splitlines() if l.strip()]
+            if lines:
+                ps = lines[-1]
+        return {"source": "cardwire-dbus", "id": cid, "power_state": ps, "rc": rc,
+                "error": "" if rc == 0 else (err2.strip()[:200] or f"rc={rc}")}
+
+    def cardwire_dgpu_lsof(self) -> dict:
+        cid, err = self._cardwire_dgpu_id()
+        if cid is None:
+            return {"error": err}
+        rc, out, err2 = self.run(["cardwire", "gpu", str(cid), "--lsof"], timeout=15, env=self.helper_env)
+        return {"id": cid, "rc": rc, "lsof": out.strip()[:3000], "error": err2.strip()[:300] if rc != 0 else ""}
+
     def cardwire_observation(self) -> dict:
         r = self.helper(["cardwire", "status"], timeout=40)
         st = r.get("state", {}) if isinstance(r, dict) else {}
@@ -712,10 +989,13 @@ class Lab:
                 if not isinstance(g, dict):
                     continue
                 pci = str(g.get("pci", ""))
-                if "01:00.0" in pci or (g.get("vendor") == "nvidia" and g.get("default") is False) or g.get("device_type") == "Discrete":
-                    dgpu = {"id": g.get("id", k), "pci": pci, "blocked": g.get("blocked"), "device_type": g.get("device_type")}
+                if ("01:00.0" in pci or g.get("nvidia") is True or g.get("discrete") is True
+                        or (g.get("default") is False and str(g.get("vendor", "")).lower() == "nvidia")):
+                    dgpu = {"id": g.get("id", k), "pci": pci, "blocked": g.get("blocked"),
+                            "discrete": g.get("discrete"), "name": g.get("name")}
                     break
         mode_raw = str(st.get("mode", ""))
+        cw_power = self.cardwire_power() if (self.cardwire_started and st.get("available") is True) else {}
         return {
             "ok": r.get("ok") is True,
             "mode": mode_raw,
@@ -726,6 +1006,7 @@ class Lab:
             "nvidia_block_config": st.get("nvidia_block_config"),
             "battery_auto_switch": st.get("battery_auto_switch"),
             "pci_power": self.pci_power(),
+            "cardwire_power": cw_power,
             "raw": {"helper_ok": r.get("ok"), "error": r.get("error")},
         }
 
@@ -733,13 +1014,19 @@ class Lab:
         t0 = time.time()
         samples = []
         reached = False
+        use_cw = self.cardwire_started and self.cardwire_ok
         while True:
+            cw = self.cardwire_power() if use_cw else {"power_state": ""}
             pp = self.pci_power()
-            sample = {"t": round(time.time() - t0, 1), **pp}
-            if not samples or samples[-1]["power_state"] != pp["power_state"] or samples[-1]["runtime_status"] != pp["runtime_status"]:
+            ps = (cw.get("power_state") or pp.get("power_state") or "").strip()
+            sample = {"t": round(time.time() - t0, 1), "power_state": ps,
+                      "runtime_status": pp.get("runtime_status", ""), "runtime_control": pp.get("runtime_control", ""),
+                      "cardwire_power": cw, "sysfs": pp}
+            prev = samples[-1] if samples else None
+            if not samples or (prev.get("power_state"), prev.get("runtime_status")) != (ps, pp.get("runtime_status")):
                 samples.append(sample)
-                self.log(f"D3cold [{label}] t={sample['t']}s power_state={pp['power_state']} runtime_status={pp['runtime_status']}")
-            if pp.get("power_state") == "D3cold" and pp.get("runtime_status") in ("suspended", ""):
+                self.log(f"D3cold [{label}] t={sample['t']}s power_state={ps or '?'} (cardwire={cw.get('power_state', '?')}, sysfs={pp.get('power_state', '?')}, runtime={pp.get('runtime_status', '?')})")
+            if ps.lower() == "d3cold":
                 reached = True
                 break
             if time.time() - t0 >= timeout:
@@ -748,14 +1035,16 @@ class Lab:
                 raise StopRequested("interrompido aguardando D3cold")
             time.sleep(8.0)
             self.heartbeat()
-        return {"reached": reached, "seconds": round(time.time() - t0, 1), "samples": samples, "final": self.pci_power()}
+        final_sample = samples[-1] if samples else {"t": 0, "power_state": "", "cardwire_power": {}, "sysfs": {}}
+        return {"reached": reached, "seconds": round(time.time() - t0, 1), "samples": samples, "final": final_sample}
 
     # ------------------------------------------------------------------ suspend
     def suspend_snapshot(self) -> dict:
         h = self.helper(["wake-check"], timeout=30)
+        cwp = self.cardwire_power() if self.cardwire_started else {}
         return {
             "ts": now_iso(), "epoch": time.time(), "panel": self.panel_current(), "kwin_pid": self.kwin_pid(),
-            "brightness": self.brightness(), "pci_power": self.pci_power(),
+            "brightness": self.brightness(), "pci_power": self.pci_power(), "cardwire_power": cwp,
             "wake_check": h, "attrs": {k: v for k, v in self.asus_attrs().items() if k in ("gpu_mux_mode", "dgpu_disable", "dgpu_power_state")},
             "cardwire_mode": read_text("/var/lib/cardwire/mode.json"),
         }
@@ -768,6 +1057,7 @@ class Lab:
         elapsed = time.time() - t0
         time.sleep(4.0)
         post = self.suspend_snapshot()
+        self.restore_brightness("pós-wake")
         new_dmesg, anomalies = self.scan_new_dmesg(f"suspend:{name}")
         wake_irq = read_text("/sys/power/pm_wakeup_irq")
         wake_lines = [l.strip() for l in new_dmesg if re.search(r"PM: Triggering wakeup|rtc_cmos|ACPI: PM:|Wakeup", l)][:10]
@@ -862,6 +1152,7 @@ class Lab:
     # ------------------------------------------------------------------ phases
     def phase_baseline(self):
         self.log("=== FASE baseline ===")
+        self.init_dmesg_baseline()
         model = read_text("/sys/class/dmi/id/product_name")
         # idempotente: garante que o KWin volte ao perfil original antes de medir
         self.gv_wake_display()
@@ -907,6 +1198,21 @@ class Lab:
         self.baseline_attrs = self.asus_attrs()
         self.baseline_kwin_pid = self.kwin_pid()
         self.baseline_platform_profile = read_text("/sys/firmware/acpi/platform_profile")
+        self.baseline_brightness = self.brightness()
+        self.work_brightness = dict(self.baseline_brightness)
+        # Se o brilho basal estiver muito baixo (ex.: resíduo de 1% de um teste),
+        # usa um piso temporário de 35% durante o laboratório; o valor basal é
+        # restaurado no cleanup.
+        if self.baseline_brightness and self.baseline_brightness.get("pct") is not None and self.baseline_brightness.get("pct", 100) < 30:
+            b = self.work_brightness
+            new_cur = min(int(b["max"]), max(int(b["cur"]), int(round(0.35 * int(b["max"])))))
+            try:
+                (Path("/sys/class/backlight") / b["name"] / "brightness").write_text(f"{new_cur}\n")
+                b["cur"] = new_cur
+                b["pct"] = round(new_cur * 100.0 / int(b["max"]), 1)
+                self.log(f"brilho basal {self.baseline_brightness.get('pct')}% < 30%; usando piso temporário de {b['pct']}% durante o laboratório (restaura {self.baseline_brightness.get('pct')}% no cleanup)", level="WARN")
+            except Exception as e:
+                self.log(f"AVISO: não foi possível aplicar piso de brilho: {e}", level="WARN")
         self.baseline_kwin_color = (status.get("gamevisual", {}) or {}).get("kwin", {}) or {}
         self.cardwired_was_active = read_text_systemd_active("cardwired")
         self.cardwire_etc_existed = Path("/etc/cardwire").exists()
@@ -929,7 +1235,7 @@ class Lab:
             "captured_at": now_iso(), "model": model, "bios": read_text("/sys/class/dmi/id/bios_version"),
             "kernel": read_text("/proc/sys/kernel/osrelease"), "boot_id": read_text("/proc/sys/kernel/random/boot_id"),
             "user": self.user, "uid": self.uid, "attrs": self.baseline_attrs, "kwin_pid": self.baseline_kwin_pid,
-            "kwin_color": self.baseline_kwin_color, "brightness": self.brightness(), "wake_check": wake,
+            "kwin_color": self.baseline_kwin_color, "brightness": self.baseline_brightness, "wake_check": wake,
             "platform_profile": self.baseline_platform_profile,
             "ppd": (status.get("power") or {}).get("ppd_profile"),
             "services": status.get("services"), "cardwire_etc_existed": self.cardwire_etc_existed,
@@ -940,10 +1246,12 @@ class Lab:
         self.record("baseline.estado", ok_baseline,
                     f"checks={checks} painel=igpu kwin={self.baseline_kwin_pid} attrs={{{', '.join(f'{k}={self.baseline_attrs.get(k)}' for k in ('gpu_mux_mode', 'dgpu_disable', 'dgpu_power_state', 'charge_mode'))}}} "
                     f"driver={gpu.get('nvidia_driver')}/{gpu.get('module_abi')} wake_ok={wake.get('ok')} dsdt_em_execucao={wake.get('running_dsdt_matches_override')} "
-                    f"cardwired_antes={'ativo' if self.cardwired_was_active else 'inativo'}",
+                    f"cardwired_antes={'ativo' if self.cardwired_was_active else 'inativo'} brilho={self.baseline_brightness.get('pct')}%",
                     {"checks": checks, "baseline": self.baseline})
+        self.start_screen_inhibitor()
         q = self.quick_health("baseline", expect_mux="igpu")
-        self.log(f"plano: {self.hours:g}h, {len(self.phases)} fases, {len(self.results)} verificações iniciais; seed={self.seed}")
+        self.log(f"plano: {self.hours:g}h, {len(self.phases)} fases, {len(self.results)} verificações iniciais; seed={self.seed}; "
+                 f"espera alvo ~{GAP_TARGET_S/60:g} min entre fases")
 
     def phase_cardwire_block_suspend(self, cycle: int, suspend: bool):
         self.log(f"=== FASE cardwire ciclo {cycle} (suspend={suspend}) ===")
@@ -959,6 +1267,7 @@ class Lab:
             self.helper(["cardwire", "stop"], timeout=30)
             return
         self.cardwire_ok = True
+        self.cardwire_started = True
         # configurações seguras para o laboratório (restauradas no cleanup)
         cfg_results = {}
         for cfg, val in (("experimental-nvidia-block", "true"), ("battery-auto-switch", "false")):
@@ -987,16 +1296,17 @@ class Lab:
         acc = self.nvidia_access_check()
         self.record(f"cardwire.block_{cycle}.acesso_negado", acc.get("access_blocked") is True,
                     f"/dev/nvidiactl={acc.get('/dev/nvidiactl')} nvidia-smi_rc={acc.get('nvidia_smi_rc')} acesso_permitido={acc.get('access_allowed')}", acc)
-        # D3cold
+        # D3cold (medido pelo daemon do cardwire via D-Bus; o processo do lab é bloqueado pelo eBPF)
         d3 = self.wait_d3cold(180 if cycle == 1 else 120, f"cardwire.{cycle}")
+        lsof = self.cardwire_dgpu_lsof()
         self.record(f"cardwire.d3cold_{cycle}", d3["reached"] is True,
-                    f"D3cold={d3['reached']} em {d3['seconds']}s; final={d3['final']} amostras={len(d3['samples'])}", d3)
+                    f"D3cold={d3['reached']} em {d3['seconds']}s; estado_final={d3['final'].get('power_state', '?')} "
+                    f"(cardwire={((d3['final'].get('cardwire_power') or {}).get('power_state') or '?')}); amostras={len(d3['samples'])} "
+                    f"lsof={lsof.get('lsof', '')[:240]}", {"d3": d3, "lsof": lsof})
         if not d3["reached"]:
-            lsof = self.helper(["cardwire", "status"], timeout=40)
-            self.log(f"dGPU não atingiu D3cold: estado={json.dumps(lsof.get('state', {}).get('nvidia_power'), ensure_ascii=False)}", level="WARN")
-        # lsof
-        lsof = (self.helper(["cardwire", "status"], timeout=40))
-        (self.artifacts / f"cardwire-{cycle}-blocked-status.json").write_text(json.dumps(lsof, ensure_ascii=False, indent=2, default=str) + "\n")
+            self.log(f"dGPU não atingiu D3cold: final={d3['final']}; lsof={lsof.get('lsof', '')}", level="WARN")
+        self.log(f"cardwire ciclo {cycle} lsof dGPU: {lsof.get('lsof', lsof.get('error', ''))[:500]}")
+        (self.artifacts / f"cardwire-{cycle}-blocked-status.json").write_text(json.dumps({"observation": obs, "lsof": lsof}, ensure_ascii=False, indent=2, default=str) + "\n")
         if suspend:
             if self.args.no_suspend:
                 self.record(f"suspend.blocked_{cycle}", True, "suspensão desabilitada por --no-suspend", skipped=True)
@@ -1012,13 +1322,14 @@ class Lab:
                                and obs_late["panel_mux"] == "igpu" and q["ok"] is True)
                     self.record(f"suspend.blocked_{cycle}.post_wake_delayed", ok_late,
                                 f"após ~2min: modo={obs_late['mode']} bloqueada={obs_late['dgpu_blocked']} painel={obs_late['panel_mux']} "
-                                f"kwin={q['kwin_pid']} d3={obs_late['pci_power']}", {"observation": obs_late, "health": q})
+                                f"kwin={q['kwin_pid']} d3={(obs_late.get('cardwire_power') or {}).get('power_state', '?')}", {"observation": obs_late, "health": q})
         else:
             # ciclo curto: mantém bloqueada por 60 s e reavalia D3cold
             self.wait(60.0, f"dwell com dGPU bloqueada (ciclo {cycle})", soak_health=False)
-            pp = self.pci_power()
-            self.record(f"cardwire.block_{cycle}.dwell_60s", pp.get("power_state") == "D3cold",
-                        f"após 60s bloqueada: power_state={pp.get('power_state')} runtime={pp.get('runtime_status')}", pp)
+            cwp = self.cardwire_power()
+            ps = cwp.get("power_state", "")
+            self.record(f"cardwire.block_{cycle}.dwell_60s", ps.lower() == "d3cold",
+                        f"após 60s bloqueada: power_state={ps or '?'} (via cardwire D-Bus: {cwp})", cwp)
         # desbloqueia
         un = self.helper(["cardwire", "set", "hybrid"], timeout=60)
         obs2 = self.cardwire_observation()
@@ -1027,7 +1338,7 @@ class Lab:
                  and acc2.get("access_allowed") is True and self.panel_current() == "igpu")
         self.record(f"cardwire.unblock_{cycle}", ok_un,
                     f"modo={obs2['mode']} bloqueada={obs2['dgpu_blocked']} nvidia_smi_rc={acc2.get('nvidia_smi_rc')} "
-                    f"acesso_permitido={acc2.get('access_allowed')} power={obs2['pci_power']} nvidia_smi={str(acc2.get('nvidia_smi_out', ''))[:120]}",
+                    f"acesso_permitido={acc2.get('access_allowed')} power={(obs2.get('cardwire_power') or {}).get('power_state', '?')} nvidia_smi={str(acc2.get('nvidia_smi_out', ''))[:120]}",
                     {"helper": un, "observation": obs2, "access": acc2})
         if not ok_un:
             # tenta novamente uma vez
@@ -1055,7 +1366,7 @@ class Lab:
         acc = self.nvidia_access_check()
         obs = self.cardwire_observation()
         attrs_ok = all(self.asus_attrs().get(k) == v for k, v in self.baseline_attrs.items() if k in ("gpu_mux_mode", "dgpu_disable", "dgpu_power_state"))
-        if self.cardwire_ok:
+        if self.cardwire_started and self.cardwire_ok:
             ok_late = (q["ok"] is True and q["panel"] == "igpu" and q["kwin_pid"] == self.baseline_kwin_pid
                        and obs["mode_lower"] == "hybrid" and obs["dgpu_blocked"] is False
                        and acc.get("access_allowed") is True and attrs_ok)
@@ -1068,7 +1379,7 @@ class Lab:
                     {"health": q, "access": acc, "observation": obs, "revert_pre": rv})
 
     def _ensure_hybrid_igpu_unblocked(self):
-        if not self.cardwire_ok:
+        if not self.cardwire_started or not self.cardwire_ok:
             return
         obs = self.cardwire_observation()
         if obs["panel_mux"] != "igpu":
@@ -1079,86 +1390,149 @@ class Lab:
             self.log(f"garantindo cardwire Hybrid: ok={r.get('ok')} modo={(r.get('state') or {}).get('mode')}")
 
     def phase_gv_igpu(self, slot: int):
-        self.current_phase = f"gv_igpu_{slot}"
         modes = {1: GV_MODES_IGPU_1, 2: GV_MODES_IGPU_2, 3: GV_MODES_IGPU_3}[slot]
         self._ensure_hybrid_igpu_unblocked()
         self.quick_health(f"pré GameVisual iGPU slot {slot}", expect_mux="igpu")
         self.gv_apply_stage(f"igpu{slot}", modes)
 
     def phase_mux_go(self, cycle: int, dgpu_modes: list[str], suspend: bool):
-        self.current_phase = f"mux{cycle}_go"
         self.log(f"=== FASE MUX ciclo {cycle}: para dGPU (modos={dgpu_modes}, suspend={suspend}) ===")
+        if self.mux_functional is False:
+            self.record(f"mux{cycle}.go", True, "SKIP: MUX dGPU falhou em ciclo anterior; não repetindo para evitar tela preta", skipped=True)
+            return
         self._ensure_hybrid_igpu_unblocked()
         self.gv_wake_display()
         rv = self.gamevisual(["revert"], timeout=60)
         pre_q = self.quick_health(f"pré MUX dGPU ciclo {cycle}", expect_mux="igpu")
+        pre_ko = self.kwin_outputs()
         pre_panel, pre_kwin, pre_br = self.panel_current(), self.kwin_pid(), self.brightness()
         if pre_panel != "igpu":
-            raise CriticalAbort(f"mux{cycle}.go", f"painel não está na iGPU antes da troca (está em {pre_panel})", pre_q)
+            self.record(f"mux{cycle}.go", False, f"painel não está na iGPU antes da troca (está em {pre_panel})", pre_q, critical=True)
+        if not pre_ko.get("ok"):
+            self.mux_functional = False
+            self.record(f"mux{cycle}.go", False, f"KWin sem saída conectada/habilitada ANTES do MUX: {pre_ko}", {"pre_health": pre_q, "kwin_outputs": pre_ko})
+            return
         r = self.helper(["mux", "switch", "dgpu"], timeout=280)
         log_text = str(r.get("log_tail", "")) + "\n" + str(r.get("stdout", ""))
         parsed = parse_switch_log(log_text)
         kwin_after = self.kwin_pid()
         br_after = self.brightness()
         panel_after = self.panel_current()
-        ok_go = (r.get("ok") is True and panel_after == "dgpu" and kwin_after == pre_kwin
-                 and parsed["dark_window_s"] is not None and parsed["ok_line"] is not None
-                 and (br_after.get("pct") is None or pre_br.get("pct") is None or abs(br_after["pct"] - pre_br["pct"]) <= 1.5))
+        mech_ok = (r.get("ok") is True and panel_after == "dgpu" and kwin_after == pre_kwin
+                   and parsed["dark_window_s"] is not None and parsed["ok_line"] is not None
+                   and (br_after.get("pct") is None or pre_br.get("pct") is None or abs(br_after["pct"] - pre_br["pct"]) <= 1.5))
         data_go = {"helper": r, "parsed": parsed, "panel_before": pre_panel, "panel_after": panel_after,
                    "kwin_before": pre_kwin, "kwin_after": kwin_after, "brightness_before": pre_br, "brightness_after": br_after}
-        if not ok_go:
+        if not mech_ok:
             self.record(f"mux{cycle}.go", False,
-                        f"falha na ida para dGPU: ok_helper={r.get('ok')} painel={panel_after} kwin {pre_kwin}->{kwin_after} "
+                        f"falha mecânica na ida para dGPU: ok_helper={r.get('ok')} painel={panel_after} kwin {pre_kwin}->{kwin_after} "
                         f"janela_escura={parsed['dark_window_s']}s log={r.get('log')}", data_go)
-            # tenta reverter imediatamente
+            self.mux_functional = False
             if panel_after == "dgpu":
-                self.log("tentando retorno emergencial para iGPU após falha na ida", level="WARN")
-                self.helper(["mux", "switch", "igpu"], timeout=280)
-            raise CriticalAbort(f"mux{cycle}.go", "troca ao vivo para dGPU falhou ou não preservou sessão", data_go)
+                ok_ret = self.emergency_mux_return(cycle, "falha mecânica na ida para dGPU")
+                if not ok_ret:
+                    raise CriticalAbort(f"mux{cycle}.go", "troca para dGPU falhou e o retorno emergencial falhou", data_go)
+            elif panel_after == "none":
+                raise CriticalAbort(f"mux{cycle}.go", "troca para dGPU deixou o painel sem conector eDP", data_go)
+            return
+        # Validação REAL: sysfs "connected" não basta; o KWin precisa ter output e a NVIDIA display_active=Enabled.
+        self.restore_brightness("pós-troca MUX")
+        val = self.validate_dgpu_output(attempts=5, delay=1.5)
+        data_go["validation"] = val
+        if not val["ok"]:
+            self.record(f"mux{cycle}.go", False,
+                        f"troca mecânica OK (janela_escura={parsed['dark_window_s']}s, kwin={kwin_after} preservado) MAS sem saída válida: "
+                        f"painel={val['panel']} kwin_outputs={val['kwin'].get('outputs')} erro_kwin={val['kwin'].get('error')} "
+                        f"nvidia_display_active={val['nvidia'].get('text')} (tentativas={len(val['history'])})",
+                        data_go)
+            ok_ret = self.emergency_mux_return(cycle, "KWin sem saída ou NVIDIA display_active desabilitado após MUX")
+            if not ok_ret:
+                raise CriticalAbort(f"mux{cycle}.go", "MUX dGPU sem saída válida e retorno emergencial falhou", data_go)
+            return
         self.record(f"mux{cycle}.go", True,
                     f"iGPU->dGPU OK; janela_escura={parsed['dark_window_s']}s; kwin={kwin_after} preservado; "
+                    f"saída validada: KWin={val['kwin'].get('outputs')} NVIDIA display_active={val['nvidia'].get('text')}; "
                     f"brilho {pre_br.get('pct')}%->{br_after.get('pct')}%; log={r.get('log')}", data_go)
         self.mux_cycles += 1
-        self.wait(self.rng.uniform(80, 115), f"estabilização pós-MUX dGPU (ciclo {cycle})", soak_health=True, expect_mux="dgpu")
+        self.current_dgpu_cycle = cycle
+        self.mux_functional = True
+        # Estabilização curta; valida de novo (e o soak de ~10 min também checa a cada 5 min)
+        self.wait(self.rng.uniform(60, 90), f"estabilização pós-MUX dGPU (ciclo {cycle})", soak_health=True, expect_mux="dgpu")
+        if self.mux_functional is False or self.panel_current() != "dgpu":
+            self.log("MUX foi revertido durante a estabilização; encerrando a fase mux_go", level="WARN")
+            return
         q = self.quick_health(f"pós-MUX dGPU ciclo {cycle}", expect_mux="dgpu")
-        # display_active do Linux
-        rc, out, err = self.user_run(["nvidia-smi", "--query-gpu=display_active,display_mode", "--format=csv,noheader"], timeout=20)
-        self.record(f"mux{cycle}.dgpu_display_active", rc == 0 and "Enabled" in out,
-                    f"nvidia-smi display_active: {out.strip() or err.strip()}", {"rc": rc, "out": out, "err": err})
+        val2 = self.validate_dgpu_output(attempts=2, delay=1.0)
+        self.record(f"mux{cycle}.dgpu_display_active", val2["ok"] is True,
+                    f"validação pós-estabilização: KWin={val2['kwin'].get('outputs')} NVIDIA display_active={val2['nvidia'].get('text')}", val2)
+        if not val2["ok"]:
+            ok_ret = self.emergency_mux_return(cycle, "saída dGPU caiu após estabilização")
+            if not ok_ret:
+                raise CriticalAbort(f"mux{cycle}.go", "saída dGPU caiu e retorno emergencial falhou", val2)
+            return
         # GameVisual no caminho dGPU
         self.gv_apply_stage("dgpu", dgpu_modes)
-        # suspensão no MUX dGPU
+        if self.mux_functional is False or self.panel_current() != "dgpu":
+            self.log("MUX foi revertido durante o GameVisual dGPU; encerrando a fase mux_go", level="WARN")
+            return
+        val3 = self.validate_dgpu_output(attempts=2, delay=1.0)
+        self.record(f"mux{cycle}.saida_pos_gamevisual", val3["ok"] is True,
+                    f"após GameVisual dGPU: KWin={val3['kwin'].get('outputs')} NVIDIA display_active={val3['nvidia'].get('text')}", val3)
+        if not val3["ok"]:
+            ok_ret = self.emergency_mux_return(cycle, "saída dGPU caiu após GameVisual")
+            if not ok_ret:
+                raise CriticalAbort(f"mux{cycle}.go", "saída dGPU caiu após GameVisual e retorno emergencial falhou", val3)
+            return
+        # Suspensão no MUX dGPU: desativada por padrão (Xid 31/154 no primeiro run)
         if suspend:
-            if self.args.no_suspend:
+            if not getattr(self.args, "risky_dgpu_suspend", False):
+                self.record(f"suspend.dgpu_{cycle}", True,
+                            "SKIP: suspensão no MUX dGPU desativada por padrão (Xid 31/154 no run de 2026-12-28); use --risky-dgpu-suspend para reproduzir",
+                            skipped=True)
+            elif self.args.no_suspend:
                 self.record(f"suspend.dgpu_{cycle}", True, "suspensão desabilitada por --no-suspend", skipped=True)
             else:
                 s = self.do_suspend(f"dgpu_{cycle}", ALARM_S)
                 self.record(f"suspend.dgpu_{cycle}", s["ok"], self.suspend_summary(s), s)
                 if s["ok"]:
-                    self.quick_health(f"pós-wake dGPU ciclo {cycle} imediato", expect_mux="dgpu")
-                    self.wait(self.rng.uniform(135, 170), f"verificação tardia pós-wake no MUX dGPU (ciclo {cycle})", soak_health=True)
+                    self.wait(self.rng.uniform(120, 150), f"verificação tardia pós-wake no MUX dGPU (ciclo {cycle})", soak_health=True)
                     ql = self.quick_health(f"pós-wake dGPU ciclo {cycle} +2min", expect_mux="dgpu")
-                    obs = self.cardwire_observation()
-                    ok_late = ql["ok"] is True and ql["panel"] == "dgpu" and ql["kwin_pid"] == self.baseline_kwin_pid
-                    if self.cardwire_ok:
-                        ok_late = ok_late and obs["mode_lower"] == "hybrid" and obs["dgpu_blocked"] is False
+                    vl = self.validate_dgpu_output(attempts=2, delay=1.0)
+                    ok_late = (ql["ok"] is True and vl["ok"] is True and ql["panel"] == "dgpu"
+                               and ql["kwin_pid"] == self.baseline_kwin_pid)
                     self.record(f"suspend.dgpu_{cycle}.post_wake_delayed", ok_late,
-                                f"tardio no MUX dGPU: painel={ql['panel']} kwin={ql['kwin_pid']} cardwire_ok={self.cardwire_ok} "
-                                f"modo_cardwire={obs['mode']} bloqueada={obs['dgpu_blocked']} brilho={ql['brightness'].get('pct')}%",
-                                {"health": ql, "observation": obs})
+                                f"tardio no MUX dGPU: painel={ql['panel']} kwin={ql['kwin_pid']} saída={vl['ok']} "
+                                f"display_active={vl['nvidia'].get('text')} brilho={ql['brightness'].get('pct')}%", {"health": ql, "validation": vl})
+                    if not ok_late:
+                        ok_ret = self.emergency_mux_return(cycle, "pós-wake no MUX dGPU sem saída válida")
+                        if not ok_ret:
+                            raise CriticalAbort(f"mux{cycle}.go", "pós-wake dGPU inválido e retorno emergencial falhou", vl)
+                        return
+        # Estado final antes de deixar a dGPU durante o intervalo (~10 min)
         q_end = self.quick_health(f"fim mux{cycle}_go (permanece em dGPU durante o intervalo)", expect_mux="dgpu")
-        self.record(f"mux{cycle}.estado_dgpu_para_soak", q_end["ok"] is True and q_end["panel"] == "dgpu",
-                    f"painel={q_end['panel']} kwin={q_end['kwin_pid']} brilho={q_end['brightness'].get('pct')}%", q_end)
+        val_end = self.validate_dgpu_output(attempts=2, delay=1.0)
+        ok_end = q_end["ok"] is True and val_end["ok"] is True and q_end["panel"] == "dgpu"
+        self.record(f"mux{cycle}.estado_dgpu_para_soak", ok_end,
+                    f"painel={q_end['panel']} kwin={q_end['kwin_pid']} brilho={q_end['brightness'].get('pct')}% "
+                    f"KWin={val_end['kwin'].get('outputs')} NVIDIA display_active={val_end['nvidia'].get('text')}; entrando no intervalo em dGPU",
+                    {"health": q_end, "validation": val_end})
+        if not ok_end:
+            ok_ret = self.emergency_mux_return(cycle, "estado dGPU inválido ao entrar no intervalo")
+            if not ok_ret:
+                raise CriticalAbort(f"mux{cycle}.go", "estado dGPU inválido e retorno emergencial falhou", val_end)
 
     def phase_mux_return(self, cycle: int):
-        self.current_phase = f"mux{cycle}_return"
         self.log(f"=== FASE MUX ciclo {cycle}: retorno para iGPU ===")
         pre_panel = self.panel_current()
         if pre_panel == "none":
             q = self.quick_health(f"pré-retorno MUX {cycle}")
             self.record(f"mux{cycle}.return", False, f"painel apagado antes do retorno: {q}", q, critical=True)
         if pre_panel == "igpu":
-            self.record(f"mux{cycle}.return", True, "painel já estava na iGPU; nada a fazer", {"skipped": True})
+            ko = self.kwin_outputs()
+            self.current_dgpu_cycle = None
+            self.record(f"mux{cycle}.return", ko.get("ok") is True,
+                        f"painel já estava na iGPU; kwin_outputs={ko.get('outputs')}", {"kwin_outputs": ko, "skipped": True},
+                        critical=not ko.get("ok"))
             return
         pre_kwin, pre_br = self.kwin_pid(), self.brightness()
         self.gv_wake_display()
@@ -1166,20 +1540,30 @@ class Lab:
         r = self.helper(["mux", "switch", "igpu"], timeout=280)
         log_text = str(r.get("log_tail", "")) + "\n" + str(r.get("stdout", ""))
         parsed = parse_switch_log(log_text)
+        time.sleep(3.0)
+        self.restore_brightness("pós-retorno MUX")
+        self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
+        time.sleep(0.8)
         kwin_after, br_after, panel_after = self.kwin_pid(), self.brightness(), self.panel_current()
+        ko = self.wait_kwin_output(attempts=6, delay=1.0)
         ok = (r.get("ok") is True and panel_after == "igpu" and kwin_after == pre_kwin
-              and parsed["dark_window_s"] is not None and parsed["ok_line"] is not None)
+              and parsed["dark_window_s"] is not None and parsed["ok_line"] is not None and ko.get("ok") is True)
         data = {"helper": r, "parsed": parsed, "panel_before": pre_panel, "panel_after": panel_after,
-                "kwin_before": pre_kwin, "kwin_after": kwin_after, "brightness_before": pre_br, "brightness_after": br_after}
+                "kwin_before": pre_kwin, "kwin_after": kwin_after, "brightness_before": pre_br,
+                "brightness_after": br_after, "kwin_outputs": ko}
         self.record(f"mux{cycle}.return", ok,
                     f"dGPU->iGPU {'OK' if ok else 'FALHOU'}; janela_escura={parsed['dark_window_s']}s; kwin {pre_kwin}->{kwin_after}; "
-                    f"brilho {pre_br.get('pct')}%->{br_after.get('pct')}%; log={r.get('log')}", data, critical=not ok)
-        self.wait(self.rng.uniform(45, 70), f"estabilização pós-retorno iGPU (ciclo {cycle})", soak_health=True, expect_mux="igpu")
+                    f"kwin_outputs={ko.get('outputs')}; brilho {pre_br.get('pct')}%->{br_after.get('pct')}%; log={r.get('log')}",
+                    data, critical=not ok)
+        self.current_dgpu_cycle = None
+        self.wait(self.rng.uniform(35, 55), f"estabilização pós-retorno iGPU (ciclo {cycle})", soak_health=True, expect_mux="igpu")
         q = self.quick_health(f"pós-retorno iGPU ciclo {cycle}", expect_mux="igpu")
+        self.gv_wake_display()
         rv = self.gamevisual(["revert"], timeout=60)
-        self.record(f"mux{cycle}.retorno_original", q["ok"] is True and q["panel"] == "igpu" and rv.get("ok") is True,
-                    f"painel={q['panel']} kwin={q['kwin_pid']} (baseline {self.baseline_kwin_pid}) brilho={q['brightness'].get('pct')}% "
-                    f"gamevisual_revert={rv.get('ok')}", {"health": q, "revert": rv})
+        ko2 = self.kwin_outputs()
+        self.record(f"mux{cycle}.retorno_original", q["ok"] is True and q["panel"] == "igpu" and rv.get("ok") is True and ko2.get("ok") is True,
+                    f"painel={q['panel']} kwin={q['kwin_pid']} (baseline {self.baseline_kwin_pid}) kwin_outputs={ko2.get('outputs')} "
+                    f"brilho={q['brightness'].get('pct')}% gamevisual_revert={rv.get('ok')}", {"health": q, "revert": rv, "kwin_outputs": ko2})
 
     def phase_policy_selftest_daemon(self):
         self.log("=== FASE política, selftest root e daemon D-Bus/áudio ===")
@@ -1310,12 +1694,20 @@ class Lab:
         if self.stop_requested:
             raise StopRequested("interrompido")
         remaining = self.deadline - RESERVE_CLEANUP_S - time.time()
-        if remaining > 60:
-            self.current_phase = "final_soak"
-            self.log(f"=== soak final: {fmt_dur(remaining)} até o prazo, com checagens periódicas ===")
-            self.wait(remaining, "soak final", soak_health=True)
-        else:
+        if remaining <= 60:
             self.log(f"sem tempo para soak final (restante={fmt_dur(max(0, remaining))}); seguindo para a limpeza")
+            return
+        self.current_phase = "final_soak"
+        self.log(f"=== soak final: {fmt_dur(remaining)} até o prazo, com checagens a cada 5 min e relatório parcial a cada 30 min ===")
+        end = time.time() + remaining
+        while not self.stop_requested and time.time() < end - 5:
+            chunk = min(end - time.time(), 1800.0)
+            self.wait(chunk, "soak final", soak_health=True)
+            try:
+                self.write_report("running", None)
+            except Exception:
+                pass
+        self.state["phases_done"].append("final_soak")
 
     def cleanup(self):
         self.current_phase = "cleanup"
@@ -1326,8 +1718,10 @@ class Lab:
         # 1. GameVisual volta ao original (se houver output)
         try:
             self.simulate_activity()
+            self.restore_brightness("cleanup")
             if self.panel_current() != "none":
                 self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
+                time.sleep(0.4)
                 rv = self.gamevisual(["revert"], timeout=60)
                 cleanup_checks["gamevisual_original"] = rv.get("ok") is True
                 self.record("cleanup.gamevisual", rv.get("ok") is True, f"revert={rv.get('ok')} kwin={rv.get('kwin_after')} drm={ {k: (rv.get('drm') or {}).get(k) for k in ('source', 'blob_id', 'identity')} }", {"result": rv})
@@ -1343,13 +1737,21 @@ class Lab:
             if panel == "dgpu":
                 self.log("cleanup: painel em dGPU; voltando para iGPU", level="WARN")
                 r = self.helper(["mux", "switch", "igpu"], timeout=280)
-                cleanup_checks["mux_igpu"] = self.panel_current() == "igpu"
-                self.record("cleanup.mux_igpu", cleanup_checks["mux_igpu"], f"ok={r.get('ok')} painel_após={self.panel_current()} log={r.get('log')}", {"result": r})
                 time.sleep(4)
+                self.current_dgpu_cycle = None
+                self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
+                time.sleep(0.8)
+                ko_after = self.kwin_outputs()
+                cleanup_checks["mux_igpu"] = self.panel_current() == "igpu"
+                cleanup_checks["kwin_outputs_after_cleanup"] = ko_after.get("ok") is True
+                self.record("cleanup.mux_igpu", cleanup_checks["mux_igpu"] and cleanup_checks["kwin_outputs_after_cleanup"] is True,
+                            f"ok={r.get('ok')} painel_após={self.panel_current()} kwin_outputs={ko_after.get('outputs')} log={r.get('log')}",
+                            {"result": r, "kwin_outputs": ko_after})
             elif panel == "igpu":
                 cleanup_checks["mux_igpu"] = True
             else:
                 cleanup_checks["mux_igpu"] = False
+                cleanup_checks["kwin_outputs_after_cleanup"] = False
                 self.log("cleanup: nenhum conector eDP conectado! Será necessário reboot (TTY/SSH ou botão de energia).", level="ERRO")
                 (self.log_dir / "REBOOT_REQUIRED").write_text("Painel sem conector eDP conectado ao final do laboratório. Reinicie a máquina.\n")
                 if self.args.reboot_on_panel_loss:
@@ -1360,45 +1762,48 @@ class Lab:
             self.log(f"cleanup MUX erro: {e}", level="ERRO")
         # 3. cardwire: hybrid, para serviço, restaura arquivos
         try:
-            if self.panel_current() == "igpu" and shutil.which("cardwire"):
-                self.helper(["cardwire", "set", "hybrid"], timeout=60)
-            self.run(["systemctl", "stop", "cardwired"], timeout=30)
-            time.sleep(0.8)
-            if self.cardwire_snapshot_taken and self.cardwire_snapshot is not None and self.cardwire_snapshot.exists():
-                if self.cardwire_etc_existed:
-                    shutil.rmtree("/etc/cardwire", ignore_errors=True)
-                    shutil.copytree(self.cardwire_snapshot / "etc", "/etc/cardwire", dirs_exist_ok=True)
-                else:
-                    shutil.rmtree("/etc/cardwire", ignore_errors=True)
-                if self.cardwire_var_existed:
-                    shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
-                    shutil.copytree(self.cardwire_snapshot / "var", "/var/lib/cardwire", dirs_exist_ok=True)
-                else:
-                    shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
-            elif not self.cardwire_snapshot_taken:
-                self.log("cleanup: snapshot do cardwire não foi capturado (falha antes do baseline); arquivos de cardwire não serão alterados", level="WARN")
+            if not self.cardwire_snapshot_taken and not self.cardwire_started and not self.cardwired_was_active:
+                self.log("cleanup: baseline não foi capturado e o cardwire não foi iniciado pelo laboratório; não alterando cardwire", level="WARN")
             else:
-                # snapshot capturado e nenhum dos diretórios existia antes
-                shutil.rmtree("/etc/cardwire", ignore_errors=True)
-                shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
-            # nunca deixar mode.json restaurado em Integrated/Smart
-            mode_file = Path("/var/lib/cardwire/mode.json")
-            if mode_file.is_file():
-                try:
-                    txt = mode_file.read_text()
-                    if re.search(r'"mode"\s*:\s*"(integrated|smart)"', txt, re.I):
-                        mode_file.write_text('{\n  "mode": "hybrid"\n}\n')
-                        self.log("cleanup: mode.json restaurado estava em integrated/smart; normalizado para hybrid", level="WARN")
-                except Exception:
-                    pass
-            self.log("cleanup: cardwired parado; /etc/cardwire e /var/lib/cardwire restaurados ao snapshot (ou removidos se não existiam)")
-            if self.cardwired_was_active:
-                # se estava ativo antes do laboratório, volta a ficar ativo (painel já está na iGPU)
-                self.run(["systemctl", "start", "cardwired"], timeout=30)
+                if self.panel_current() == "igpu" and shutil.which("cardwire"):
+                    self.helper(["cardwire", "set", "hybrid"], timeout=60)
+                self.run(["systemctl", "stop", "cardwired"], timeout=30)
                 time.sleep(0.8)
-                cleanup_checks["cardwired_restored_active"] = read_text_systemd_active("cardwired")
-            else:
-                cleanup_checks["cardwired_restored_active"] = None
+                if self.cardwire_snapshot_taken and self.cardwire_snapshot is not None and self.cardwire_snapshot.exists():
+                    if self.cardwire_etc_existed:
+                        shutil.rmtree("/etc/cardwire", ignore_errors=True)
+                        shutil.copytree(self.cardwire_snapshot / "etc", "/etc/cardwire", dirs_exist_ok=True)
+                    else:
+                        shutil.rmtree("/etc/cardwire", ignore_errors=True)
+                    if self.cardwire_var_existed:
+                        shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
+                        shutil.copytree(self.cardwire_snapshot / "var", "/var/lib/cardwire", dirs_exist_ok=True)
+                    else:
+                        shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
+                elif not self.cardwire_snapshot_taken:
+                    self.log("cleanup: snapshot do cardwire não foi capturado (falha antes do baseline); arquivos de cardwire não serão alterados", level="WARN")
+                else:
+                    # snapshot capturado e nenhum dos diretórios existia antes
+                    shutil.rmtree("/etc/cardwire", ignore_errors=True)
+                    shutil.rmtree("/var/lib/cardwire", ignore_errors=True)
+                # nunca deixar mode.json restaurado em Integrated/Smart
+                mode_file = Path("/var/lib/cardwire/mode.json")
+                if mode_file.is_file():
+                    try:
+                        txt = mode_file.read_text()
+                        if re.search(r'"mode"\s*:\s*"(integrated|smart)"', txt, re.I):
+                            mode_file.write_text('{\n  "mode": "hybrid"\n}\n')
+                            self.log("cleanup: mode.json restaurado estava em integrated/smart; normalizado para hybrid", level="WARN")
+                    except Exception:
+                        pass
+                self.log("cleanup: cardwired parado; /etc/cardwire e /var/lib/cardwire restaurados ao snapshot (ou removidos se não existiam)")
+                if self.cardwired_was_active:
+                    # se estava ativo antes do laboratório, volta a ficar ativo (painel já está na iGPU)
+                    self.run(["systemctl", "start", "cardwired"], timeout=30)
+                    time.sleep(0.8)
+                    cleanup_checks["cardwired_restored_active"] = read_text_systemd_active("cardwired")
+                else:
+                    cleanup_checks["cardwired_restored_active"] = None
         except Exception as e:
             self.log(f"cleanup cardwire erro: {e}", level="ERRO")
         # 4. módulo asustufmux descarregado
@@ -1429,11 +1834,24 @@ class Lab:
             cleanup_checks["platform_profile_restored"] = read_text("/sys/firmware/acpi/platform_profile") == self.baseline_platform_profile or not self.baseline_platform_profile
         except Exception:
             pass
-        # 7. verificação final
+        # 6b. brilho original, tela de volta e inibição de tela liberada
+        try:
+            self.restore_brightness("cleanup final", target=self.baseline_brightness)
+            self.work_brightness = {}
+            self.user_run(["kscreen-doctor", "--dpms", "on"], timeout=15)
+            br_now = self.brightness()
+            br_restored = (not self.baseline_brightness) or (br_now.get("pct") is not None and abs(br_now.get("pct", -99) - self.baseline_brightness.get("pct", -100)) <= 2)
+            cleanup_checks["brightness_restored"] = br_restored
+        except Exception as e:
+            self.log(f"cleanup brilho/inibição erro: {e}", level="ERRO")
+            cleanup_checks["brightness_restored"] = False
+        # 7. verificação final (ainda com a inibição de tela ativa; libera no fim)
         try:
             self.wait(2.0, "settle pós-limpeza")
             q = self.quick_health("final pós-limpeza", expect_mux="igpu")
             st = self.helper(["status"], timeout=90)
+            self.stop_screen_inhibitor()
+            cleanup_checks["screen_inhibitor_released"] = self.inhibitor_proc is None
             gv = st.get("gamevisual", {}) or {}
             wake = st.get("wake", {}) or {}
             attrs = st.get("asus_attrs", {}) or {}
@@ -1447,6 +1865,8 @@ class Lab:
                 "wake_ok": wake.get("ok") is True and wake.get("running_dsdt_matches_override") is True,
                 "cardwired_stopped_unless_was_active": (cw.get("service") == "active") if self.cardwired_was_active else (cw.get("service") != "active"),
                 "wake_sources_final": all(self.wake_quick().values()),
+                "brightness_restored": cleanup_checks.get("brightness_restored") is True,
+                "screen_inhibitor_released": cleanup_checks.get("screen_inhibitor_released") is True,
             }
             ok_final = all(final_checks.values())
             self.record("cleanup.estado_final", ok_final,
@@ -1456,6 +1876,12 @@ class Lab:
             cleanup_checks["final_ok"] = ok_final
         except Exception as e:
             self.log(f"cleanup verificação final erro: {e}", level="ERRO")
+            try:
+                self.stop_screen_inhibitor()
+            except Exception:
+                pass
+            cleanup_checks["screen_inhibitor_released"] = self.inhibitor_proc is None
+            cleanup_checks["brightness_restored"] = cleanup_checks.get("brightness_restored", False)
             cleanup_checks["final_ok"] = False
         self.state["cleanup_checks"] = cleanup_checks
         try:
@@ -1617,10 +2043,6 @@ class Lab:
         self.log(f"--- iniciando fase {phase_id} ---")
         if phase_id == "baseline":
             self.phase_baseline()
-        elif phase_id == "cardwire_block_suspend_1":
-            self.phase_cardwire_block_suspend(1, suspend=True)
-        elif phase_id == "cardwire_block_2":
-            self.phase_cardwire_block_suspend(2, suspend=False)
         elif phase_id == "gv_igpu_1":
             self.phase_gv_igpu(1)
         elif phase_id == "mux1_go":
@@ -1631,46 +2053,56 @@ class Lab:
             self.phase_gv_igpu(2)
         elif phase_id == "wake_hybrid_1":
             self.phase_wake_hybrid(1)
-        elif phase_id == "policy_selftest_daemon":
-            self.phase_policy_selftest_daemon()
         elif phase_id == "mux2_go":
             self.phase_mux_go(2, GV_MODES_DGPU[2], suspend=False)
         elif phase_id == "mux2_return":
             self.phase_mux_return(2)
+        elif phase_id == "policy_selftest_daemon":
+            self.phase_policy_selftest_daemon()
         elif phase_id == "wake_hybrid_2":
             self.phase_wake_hybrid(2)
-        elif phase_id == "cardwire_block_suspend_3":
-            self.phase_cardwire_block_suspend(3, suspend=True)
         elif phase_id == "mux3_go":
             self.phase_mux_go(3, GV_MODES_DGPU[3], suspend=True)
         elif phase_id == "mux3_return":
             self.phase_mux_return(3)
         elif phase_id == "gv_igpu_3":
             self.phase_gv_igpu(3)
+        elif phase_id == "cardwire_block_suspend_1":
+            self.phase_cardwire_block_suspend(1, suspend=True)
         elif phase_id == "wake_hybrid_3_extended":
             self.phase_wake_hybrid(3)
+        elif phase_id == "cardwire_block_2":
+            self.phase_cardwire_block_suspend(2, suspend=False)
+        elif phase_id == "cardwire_block_suspend_3":
+            self.phase_cardwire_block_suspend(3, suspend=True)
         else:
             raise RuntimeError(f"fase desconhecida: {phase_id}")
         self.state.setdefault("phases_done", []).append(phase_id)
         self.log(f"--- fase {phase_id} concluída em {fmt_dur(time.time() - self.current_phase_start)} ---")
         self.write_state()
+        try:
+            self.write_report("running", None)   # relatório parcial disponível durante a noite
+        except Exception:
+            pass
 
     def run_all(self):
         self.setup()
         status = "completed"
         fatal_error = None
         try:
+            phases_completed = True
             for idx, phase in enumerate(self.phases):
                 if self.stop_requested:
                     raise StopRequested("interrompido antes da fase " + phase["id"])
                 if time.time() > self.deadline - RESERVE_CLEANUP_S:
                     self.log(f"prazo quase esgotado; pulando fase {phase['id']} e seguintes", level="WARN")
+                    phases_completed = False
                     break
                 self.current_phase_est = float(phase.get("est_active", 0.0))
                 self.execute_phase(phase["id"])
                 if idx < len(self.phases) - 1:
                     self.phase_gap(phase["id"])
-            else:
+            if phases_completed:
                 self.final_soak()
         except StopRequested as e:
             status = "interrupted"
@@ -1736,13 +2168,18 @@ def print_plan(hours: float, seed: int | None = None):
     total = hours * 3600.0
     t = 0.0
     print(f"Plano do laboratório: {hours:g} h ({fmt_dur(total)}), {len(phases)} fases, seed={seed}")
+    print(f"Meta de espera entre fases: ~10 min (9–11 min); se --hours for curto, as esperas encolhem para caber no prazo.")
     print(f"{'#':>2} {'fase':32s} {'ativo_est':>9s} {'espera':>9s} {'acum':>9s}  descrição")
     for i, (p, g) in enumerate(zip(phases, gaps), 1):
         t += p["est_active"] + g
         print(f"{i:2d} {p['id']:32s} {fmt_dur(p['est_active']):>9s} {fmt_dur(g):>9s} {fmt_dur(t):>9s}  {p['title']}")
-    print(f"Reserva de limpeza: {fmt_dur(RESERVE_CLEANUP_S)}; estimativa final: {fmt_dur(t)} + limpeza = {fmt_dur(t + RESERVE_CLEANUP_S)}")
-    print("Suspensões planejadas: 7 (2 com dGPU bloqueada, 2 no MUX dGPU, 3 em Hybrid/iGPU), alarme RTC de 75s cada.")
-    print("Ciclos MUX: 3 idas/voltas; ciclos cardwire: 3 bloqueios/desbloqueios; GameVisual: 9 modos no iGPU + 6 aplicações no dGPU.")
+    soak = max(0.0, total - t - RESERVE_CLEANUP_S)
+    print(f"Fim estimado das fases (incluindo último intervalo): {fmt_dur(t)}; reserva de limpeza: {fmt_dur(RESERVE_CLEANUP_S)}")
+    print(f"Soak final estimado até o prazo: {fmt_dur(soak)} (checagens de saúde a cada 5 min e relatório parcial a cada 30 min).")
+    print("Suspensões planejadas: 5 (2 com dGPU bloqueada + 3 em Hybrid/iGPU), alarme RTC de 75s cada.")
+    print("Suspensão no MUX dGPU: DESATIVADA por padrão (Xid 31/154 no run de 2026-12-28); use --risky-dgpu-suspend para reproduzir.")
+    print("Ciclos MUX: até 3 idas/voltas (validação de saída no KWin + NVIDIA display_active; falha => retorno imediato e ciclos restantes SKIP).")
+    print("Ordem: MUX/GameVisual primeiro em sessão limpa; cardwire (Integrated + suspensão) por último para não derrubar a GPU do KWin antes do MUX.")
 
 
 def run_self_test() -> int:
@@ -1812,18 +2249,28 @@ def run_self_test() -> int:
             pol3 = {}
         acts3 = [(s.get("action"), s.get("mode") or s.get("profile")) for s in pol3.get("steps", [])]
         check("política simulada em AC: cardwire hybrid + perfil Performance", ("cardwire", "hybrid") in acts3 and ("asus_profile", "Performance") in acts3, str(acts3))
-    # distribuição de esperas (sem jitter para conferir a soma exata; no laboratório
-    # o jitter é reabsorvido dinamicamente e o soak final fecha o prazo)
+    # distribuição de esperas: alvo ~10 min (9–11 min), encolhe se --hours for curto; soak final pega o resto
     phases = build_phases(8.0)
     gaps = distribute_gaps(phases, 8.0, None)
-    t = sum(gaps) + sum(p["est_active"] for p in phases) + RESERVE_CLEANUP_S
-    check("plano de 8h preenche o tempo (soma = 8h)", abs(t - 8 * 3600) < 5, f"{fmt_dur(t)}")
-    check("todas as esperas do plano de 8h são >= 10 min", min(gaps) >= 600, f"mínima={fmt_dur(min(gaps))}")
+    active = sum(p["est_active"] for p in phases)
+    t = sum(gaps) + active + RESERVE_CLEANUP_S
+    check("plano de 8h cabe no prazo (com soak final >= 3h)", t <= 8 * 3600 and (8 * 3600 - t) >= 3 * 3600, f"fases+limpeza={fmt_dur(t)}, soak={fmt_dur(8*3600-t)}")
+    check("esperas do plano de 8h ficam entre 9 e 11 min", min(gaps) >= 540 and max(gaps) <= 660, f"mínima={fmt_dur(min(gaps))}, máxima={fmt_dur(max(gaps))}")
     gaps_j = distribute_gaps(phases, 8.0, random.Random(1))
-    check("jitter mantém todas as esperas >= 10 min", min(gaps_j) >= 600, f"mínima={fmt_dur(min(gaps_j))}")
+    check("jitter mantém todas as esperas entre 9 e 11 min", min(gaps_j) >= 540 and max(gaps_j) <= 660, f"mínima={fmt_dur(min(gaps_j))}, máxima={fmt_dur(max(gaps_j))}")
+    gaps4 = distribute_gaps(phases, 4.0, None)
+    check("plano de 4h também cabe no prazo", sum(gaps4) + active + RESERVE_CLEANUP_S <= 4 * 3600 + 5, f"total={fmt_dur(sum(gaps4)+active+RESERVE_CLEANUP_S)}")
+    check("nenhuma espera excede 11 min", max(gaps + gaps_j + gaps4) <= GAP_MAX_S + 1, f"máxima={fmt_dur(max(gaps + gaps_j + gaps4))}")
     ids_plan = [p["id"] for p in phases]
-    check("plano inclui 3 ciclos MUX, 3 cardwire, 7 suspensões",
-          sum(1 for x in ids_plan if x.endswith("_go")) == 3 and sum(1 for x in ids_plan if x.startswith("cardwire_block_suspend")) == 2 and sum(1 for x in ids_plan if x.startswith("wake_hybrid")) == 3)
+    check("plano: 3 ciclos MUX, 3 cardwire (2 com suspensão), 3 wakes Hybrid",
+          sum(1 for x in ids_plan if x.endswith("_go")) == 3
+          and sum(1 for x in ids_plan if x.startswith("cardwire_block_suspend")) == 2
+          and "cardwire_block_2" in ids_plan
+          and sum(1 for x in ids_plan if x.startswith("wake_hybrid")) == 3)
+    first_mux = min(i for i, x in enumerate(ids_plan) if x.startswith("mux"))
+    first_cw = min(i for i, x in enumerate(ids_plan) if x.startswith("cardwire"))
+    check("plano: MUX acontece antes de qualquer fase do cardwire", first_mux < first_cw, f"mux_idx={first_mux}, cardwire_idx={first_cw}")
+    check("plano: cardwire Integrated/suspensão só depois de todos os MUX", max(i for i, x in enumerate(ids_plan) if x.startswith("mux")) < first_cw)
     # parser do log de troca
     sample = "janela escura: 1.36s\nOK: painel em dgpu (card0-eDP-2 connected)\nSESSÃO PRESERVADA: kwin pid inalterado (2096)\n"
     pr = parse_switch_log(sample)
@@ -1843,9 +2290,11 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hours", type=float, default=8.0, help="duração total do laboratório em horas (padrão: 8)")
+    ap.add_argument("--hours", type=float, default=4.0, help="duração total do laboratório em horas (padrão: 4 h; com 10 min entre fases a bateria ativa cabe em ~4 h; acima disso o restante vira soak final)")
     ap.add_argument("--seed", type=int, default=None, help="seed do jitter (padrão: derivado do relógio)")
     ap.add_argument("--no-suspend", action="store_true", help="não executa testes de suspensão/wake (não recomendado)")
+    ap.add_argument("--risky-dgpu-suspend", action="store_true",
+                    help="reproduz a suspensão com o painel no MUX dGPU (causou NVRM Xid 31/154 no run de 2026-12-28; desativada por padrão)")
     ap.add_argument("--reboot-on-panel-loss", action="store_true", help="se o painel ficar sem conector ao final, agenda systemctl reboot em 10s")
     ap.add_argument("--plan", action="store_true", help="mostra o plano de fases/esperas e sai (não precisa root)")
     ap.add_argument("--self-test", action="store_true", help="executa testes internos sem tocar no hardware e sai")

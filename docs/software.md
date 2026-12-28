@@ -113,10 +113,21 @@ Uso: `asustuf-helper [--root DIR] <comando>`; saída sempre JSON.
   é alterado para não disputar o `platform_profile` com o asusd.
 
 `cardwire` (pacote CachyOS 0.12.5-1, GPL-3.0) usa eBPF LSM para esconder os
-dispositivos da dGPU de processos não autorizados e colocá-la em D3cold. A
-validação de hardware (D3cold, retorno, suspensão com dGPU bloqueada) é feita
-pelo laboratório noturno. O laboratório não ativa o `battery-auto-switch` do
-cardwire (política própria) e restaura `/etc/cardwire` e `/var/lib/cardwire`.
+dispositivos da dGPU de processos não autorizados e colocá-la em D3cold. O
+laboratório noturno mede o `power_state` pelo daemon (o processo do lab também
+é bloqueado pelo eBPF) e restaura `/etc/cardwire` e `/var/lib/cardwire`.
+
+**Interação conhecida com o KWin (1º run, 2026-12-28):** o KWin abre as duas
+GPUs no boot e não está na whitelist do cardwire. Em `Integrated`, ele não
+consegue reabrir os nós NVIDIA; se isso coincide com uma suspensão, o KWin
+registra `Atomic commit failed: EACCESS` e perde a GPU NVIDIA (“There are no
+outputs”), e um MUX dGPU posterior fica sem saída (tela preta). Por isso o
+laboratório agora roda **MUX/GameVisual primeiro** em uma sessão recém-iniciada
+e deixa o **cardwire por último**. A suspensão no MUX dGPU também foi
+desativada por padrão: no 1º run ela gerou `NVRM Xid 31`/`Xid 154` (recuperação
+= OS Reboot). A política Eco/Integrated em produção precisa considerar que,
+após um ciclo Integrated + suspensão, pode ser necessário reabrir a sessão para
+o KWin voltar a enxergar a GPU NVIDIA antes de usar o MUX dGPU.
 
 ## Áudio
 
