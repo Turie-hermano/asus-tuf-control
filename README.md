@@ -147,6 +147,22 @@ incluir um ciclo `rtcwake` de 30 s, `--abort` e `--status`. Relatórios em
 run (D3cold atingido já no boot, `cardwired` antes do display manager) em
 [docs/eco-boot.md](docs/eco-boot.md).
 
+### Teste na bateria (após o Eco)
+
+Com o Eco validado, o próximo teste é o real com o carregador desconectado:
+
+```bash
+./bin/asustuf-battery-test --reboot   # arma o boot Eco e reinicia (pode já estar na bateria)
+# após o login:
+./bin/asustuf-battery-test            # aguarda desconectar o carregador, valida e restaura
+```
+
+Ele valida fonte em bateria, política Optimized real (`Integrated` + `Quiet`),
+consumo por 2 min (padrão; `--minutes`), suspensão RTC de 30 s (padrão;
+`--no-suspend` pula) e restaura também o perfil de plataforma. Relatório em
+`/var/log/asustuf-lab/battery-test-latest/report.md`; detalhes em
+[docs/battery-test.md](docs/battery-test.md).
+
 ## Requisitos
 
 - ASUS TUF FX507VV (ou outra máquina ASUS com o mesmo NvDDS/MUX; adaptar/validar);
@@ -262,6 +278,7 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `bin/asustuf-build-*`, `bin/asustuf-control`: build local e launcher da UI/daemon.
 - `bin/asustuf-night-run`, `bin/asustuf-night-lab`: laboratório noturno e entrada única.
 - `bin/asustuf-eco-boot`: teste rápido de Eco no boot (cardwire Integrated antes do display manager; D3cold/sessão/restauração).
+- `bin/asustuf-battery-test`: teste real na bateria (Eco no boot + política Optimized + consumo + suspensão + restauração do perfil).
 - `tools/`: `drm-lut.c` (leitura do GAMMA_LUT), `mk-icc.c` (ICC sRGB + vcgt),
   `extract-gamevisual-luts.py` e o coletor Windows.
 - `gamevisual/`: `index.json` e `profiles/*.json` (10 perfis 3×256 com SHA-256;
@@ -270,8 +287,9 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `ui/`: UI `TUF Control` em Qt6/QML + Kirigami (código próprio).
 - `systemd/`, `packaging/`: unidade de usuário e esqueleto de pacote Arch/CachyOS.
 - `docs/`: arquitetura do MUX, validação, recuperação, software, laboratório noturno
-  e teste de Eco no boot ([software.md](docs/software.md),
-  [laboratorio-noturno.md](docs/laboratorio-noturno.md), [eco-boot.md](docs/eco-boot.md)).
+  e testes de boot/bateria ([software.md](docs/software.md),
+  [laboratorio-noturno.md](docs/laboratorio-noturno.md), [eco-boot.md](docs/eco-boot.md),
+  [battery-test.md](docs/battery-test.md)).
 - `data/linux/`: logs de validação no Linux (versionados). Ver
   [data/README.md](data/README.md); a coleta bruta Windows/ACPI/registro fica
   local e fora do git por privacidade, tamanho e licenciamento.

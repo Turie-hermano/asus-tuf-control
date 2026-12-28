@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""Teste na bateria — ASUS TUF Gaming F15 FX507VV.
+
+Fluxo:
+  1. (setup) Salva snapshot completo, arma o cardwired em Integrated antes do
+     display manager (mesmo mecanismo do teste de Eco no boot) e pede reboot
+     (ou reinicia com --reboot). Pode ser executado já na bateria ou na tomada.
+  2. (após o login) Se o carregador ainda estiver conectado, aguarda você
+     desconectá-lo. Com a fonte em bateria, valida:
+       - boot com cardwired antes do display manager, D3cold, sessão no iGPU,
+         acesso negado à dGPU e kernel sem anomalias (checks do Eco no boot);
+       - estado da bateria (descarga, carga, energia, potência, ciclos);
+       - política Optimized real (`asustuf-helper policy --execute`): plano
+         optimized-battery → cardwire Integrated + perfil Quiet, e confere o
+         `platform_profile` efetivo;
+       - consumo por alguns minutos (padrão 2 min, amostras a cada 10 s) com
+         D3cold verificado em todas as amostras;
+       - suspensão/acordar com RTC (30 s) por padrão (use --no-suspend para
+         pular), conferindo sessão, perfil Quiet, bateria e D3cold;
+       - estabilidade final (sessão, bateria, cardwire, D3cold, kernel).
+  3. Sempre restaura o snapshot (cardwire, drop-ins, serviço, nvidia-powerd,
+     brilho e perfil de plataforma) e gera o relatório.
+
+Uso (usuário normal; chama sudo quando necessário):
+  ./bin/asustuf-battery-test                 # arma e pede reboot
+  ./bin/asustuf-battery-test --reboot        # arma e reinicia
+  ./bin/asustuf-battery-test                 # após o login: aguarda bateria, verifica e restaura
+  ./bin/asustuf-battery-test --no-suspend    # pula o ciclo de suspensão
+  ./bin/asustuf-battery-test --minutes 3     # mede consumo por 3 min (0 desliga)
+  ./bin/asustuf-battery-test --abort         # desarma/restaura sem verificar
+  ./bin/asustuf-battery-test --status
+  ./bin/asustuf-battery-test --self-test     # não precisa root
+
+Relatórios: /var/log/asustuf-lab/battery-test-<timestamp>/ e symlink
+/var/log/asustuf-lab/battery-test-latest.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HELPER = ROOT / "daemon/target/release/asustuf-helper"
+BATTERY_STATE_DIR = Path("/var/lib/asustuf-battery-test")
+BATTERY_STATE_FILE = BATTERY_STATE_DIR / "state.json"
+SUSPEND_ALARM_S = 30
+
+# Reaproveita utilitários e o fluxo de snapshot/boot já validados do eco-boot.
+_loader = importlib.machinery.SourceFileLoader("asustuf_eco_boot", str(ROOT / "bin/asustuf-eco-boot"))
+_spec = importlib.util.spec_from_loader("asustuf_eco_boot", _loader)
+eco = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(eco)
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def platform_profile_to_choice(profile: str) -> str:
+    return {"quiet": "Quiet", "balanced": "Balanced", "performance": "Performance"}.get(str(profile).strip().lower(), "")
+
+
+def summarize_consumption(samples: list[dict], planned_s: float = 0.0) -> dict:
+    """Calcula resumo do consumo a partir das amostras coletadas."""
+    if not samples:
+        return {"n": 0, "elapsed_s": 0.0, "on_battery_all": False, "not_charging": False,
+                "all_d3cold": False, "avg_w": None, "min_w": None, "max_w": None,
+                "energy_delta_wh": None, "projected_h": None, "capacity_start": None, "capacity_end": None,
+                "ok_duration": False}
+    elapsed = round(float(samples[-1].get("t", 0)) - float(samples[0].get("t", 0)), 1)
+    powers = [float(s["power_w"]) for s in samples if s.get("power_w") is not None and float(s["power_w"]) > 0]
+    avg = sum(powers) / len(powers) if powers else None
+    e0 = samples[0].get("energy_now_wh")
+    e1 = samples[-1].get("energy_now_wh")
+    edelta = round(float(e0) - float(e1), 4) if (e0 is not None and e1 is not None) else None
+    if avg is None and edelta is not None and elapsed > 0:
+        avg = edelta / (elapsed / 3600.0)
+    projected = round(float(e1) / avg, 2) if (avg and avg > 0 and e1 is not None) else None
+    d3s = [str(s.get("d3", "")).lower() for s in samples]
+    return {
+        "n": len(samples), "elapsed_s": elapsed,
+        "on_battery_all": all(not s.get("on_ac") for s in samples),
+        "not_charging": all(str(s.get("status", "")).lower() not in ("charging", "full") for s in samples),
+        "all_d3cold": all(x == "d3cold" for x in d3s),
+        "avg_w": round(avg, 2) if avg is not None else None,
+        "min_w": round(min(powers), 2) if powers else None,
+        "max_w": round(max(powers), 2) if powers else None,
+        "energy_delta_wh": edelta,
+        "projected_h": projected,
+        "capacity_start": samples[0].get("capacity"), "capacity_end": samples[-1].get("capacity"),
+        "ok_duration": elapsed >= max(1.0, planned_s - 2.0),
+    }
+
+
+class BatteryTest(eco.EcoBootTest):
+    LABEL = "ASUSTUF BATTERY TEST"
+    SCRIPT_HINT = "./bin/asustuf-battery-test"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.args.with_suspend = False  # o eco.run_verify_checks não deve suspender sozinho
+        self.verify_data = {}
+        self.battery_measure: dict | None = None
+
+    # ------------------------------------------------------------------ state/log paths
+    def make_log_dir(self, prefix: str = "battery-test", link_name: str = "battery-test-latest"):
+        return super().make_log_dir(prefix=prefix, link_name=link_name)
+
+    def persist_state(self):
+        if not self.state_doc:
+            return
+        self.state_doc["results"] = self.results
+        self.state_doc["counts"] = self.counts
+        self.state_doc["updated_iso"] = now_iso()
+        try:
+            BATTERY_STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(BATTERY_STATE_DIR, 0o700)
+            except Exception:
+                pass
+            tmp = BATTERY_STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state_doc, ensure_ascii=False, indent=2, default=str) + "\n")
+            os.replace(tmp, BATTERY_STATE_FILE)
+        except Exception as e:
+            try:
+                self.log(f"AVISO: falha ao persistir estado em {BATTERY_STATE_FILE}: {e}", level="WARN")
+            except Exception:
+                pass
+
+    def load_state(self) -> dict | None:
+        try:
+            if BATTERY_STATE_FILE.is_file():
+                return json.loads(BATTERY_STATE_FILE.read_text())
+        except Exception:
+            pass
+        return None
+
+    # ------------------------------------------------------------------ hardware helpers
+    def power_state(self) -> dict:
+        mains, bats = [], []
+        ps_dir = Path("/sys/class/power_supply")
+        if ps_dir.is_dir():
+            for p in sorted(ps_dir.iterdir()):
+                ty = eco.read_text(p / "type")
+                if ty == "Mains":
+                    mains.append({"name": p.name, "online": eco.read_text(p / "online") == "1"})
+                elif ty == "Battery":
+                    d = {"name": p.name, "status": eco.read_text(p / "status"),
+                         "capacity": eco.read_int(p / "capacity")}
+                    for k in ("energy_now", "energy_full", "energy_full_design", "power_now",
+                              "voltage_now", "current_now", "cycle_count"):
+                        v = eco.read_int(p / k)
+                        if v is not None:
+                            d[k] = v
+                    bats.append(d)
+        on_ac = any(m["online"] for m in mains)
+        return {"on_ac": on_ac, "mains": mains, "batteries": bats,
+                "battery": bats[0] if bats else {}}
+
+    def _helper(self, args: list[str], timeout: float = 120) -> dict:
+        rc, out, err = self.run([str(HELPER), "--root", str(ROOT), *args], timeout=timeout)
+        try:
+            j = json.loads(out)
+        except Exception:
+            j = {"ok": False, "parse_error": True, "rc": rc, "stdout": out[-1000:], "stderr": err[-1000:]}
+        if not isinstance(j, dict):
+            j = {"ok": False, "result": j}
+        j.setdefault("_rc", rc)
+        return j
+
+    # ------------------------------------------------------------------ snapshot/cleanup extras
+    def snapshot_system(self) -> dict:
+        backup = super().snapshot_system()
+        backup["platform_profile"] = eco.read_text("/sys/firmware/acpi/platform_profile")
+        backup["platform_profile_choices"] = eco.read_text("/sys/firmware/acpi/platform_profile_choices")
+        backup["power_at_setup"] = self.power_state()
+        try:
+            (self.snapshot_dir / "meta.json").write_text(json.dumps(backup, ensure_ascii=False, indent=2, default=str) + "\n")
+            os.chmod(self.snapshot_dir / "meta.json", 0o600)
+        except Exception:
+            pass
+        return backup
+
+    def restore_system(self, meta: dict) -> dict:
+        checks = super().restore_system(meta)
+        base = str(((meta or {}).get("backup") or {}).get("platform_profile") or "").strip()
+        try:
+            cur = eco.read_text("/sys/firmware/acpi/platform_profile")
+            if base and cur != base:
+                target = platform_profile_to_choice(base)
+                if target and HELPER.is_file():
+                    rc, out, err = self.run([str(HELPER), "--root", str(ROOT), "profile", "set", target], timeout=40)
+                    self.log(f"cleanup: perfil de plataforma via helper {cur!r}->{target!r} rc={rc}")
+                cur2 = eco.read_text("/sys/firmware/acpi/platform_profile")
+                if base and cur2 != base:
+                    try:
+                        Path("/sys/firmware/acpi/platform_profile").write_text(base + "\n")
+                        self.log(f"cleanup: perfil de plataforma gravado direto {cur2!r}->{base!r}")
+                    except Exception as e:
+                        self.log(f"cleanup: falha ao gravar perfil de plataforma direto: {e}", level="WARN")
+            after = eco.read_text("/sys/firmware/acpi/platform_profile")
+            checks["platform_profile_ok"] = (not base) or (after == base)
+            self.log(f"cleanup: platform_profile={after!r} (basal={base!r})")
+        except Exception as e:
+            checks["platform_profile_ok"] = False
+            self.log(f"cleanup: erro ao restaurar perfil de plataforma: {e}", level="WARN")
+        return checks
+
+    def _record_cleanup(self, checks: dict):
+        super()._record_cleanup(checks)
+        if checks:
+            self.record("cleanup.perfil_plataforma", checks.get("platform_profile_ok") is True,
+                        f"perfil de plataforma restaurado={checks.get('platform_profile_ok')} "
+                        f"(atual={eco.read_text('/sys/firmware/acpi/platform_profile')!r})",
+                        {"current": eco.read_text("/sys/firmware/acpi/platform_profile")})
+
+    # ------------------------------------------------------------------ battery wait/measure
+    def _wait_for_battery(self) -> dict:
+        t0 = time.time()
+        last_note = 0.0
+        while True:
+            ps = self.power_state()
+            batt = ps["battery"]
+            if not ps["on_ac"] and str(batt.get("status", "")).lower() != "full":
+                self.log(f"fonte em bateria confirmada: status={batt.get('status')!r} capacidade={batt.get('capacity')}% "
+                         f"energia={(batt.get('energy_now') or 0) / 1e6:.1f}Wh potência={(batt.get('power_now') or 0) / 1e6:.2f}W")
+                return ps
+            elapsed = time.time() - t0
+            if elapsed > float(self.args.wait_battery):
+                raise RuntimeError(f"carregador ainda conectado após {self.args.wait_battery:.0f}s; "
+                                   "desconecte a fonte e rode novamente (ou use --abort para desarmar)")
+            if elapsed - last_note >= 5.0 or last_note == 0.0:
+                msg = (f"AGUARDANDO DESCONECTAR O CARREGADOR — fonte ainda online "
+                       f"({int(float(self.args.wait_battery) - elapsed)}s restantes)...")
+                self.log(msg, level="WARN")
+                try:
+                    print(f"\n>>> {msg}\n", flush=True)
+                except Exception:
+                    pass
+                last_note = max(elapsed, 0.1)
+            time.sleep(1.0)
+
+    def _measure_battery(self, minutes: float, dgpu_id):
+        planned = max(5.0, minutes * 60.0)
+        interval = 10.0 if planned >= 60.0 else 5.0
+        self.log(f"medindo consumo por {planned:.0f}s (amostras a cada {interval:.0f}s; D3cold verificado em cada amostra)...")
+        t0 = time.time()
+        samples = []
+        next_t = 0.0
+        while True:
+            now = time.time()
+            ps = self.power_state()
+            b = ps["battery"]
+            d3 = self._cardwire_power_dgpu(dgpu_id) if dgpu_id is not None else {"power_state": ""}
+            sample = {
+                "t": round(now - t0, 1),
+                "on_ac": ps["on_ac"],
+                "status": b.get("status"),
+                "capacity": b.get("capacity"),
+                "energy_now_wh": round(b["energy_now"] / 1e6, 3) if b.get("energy_now") is not None else None,
+                "power_w": round(b["power_now"] / 1e6, 3) if b.get("power_now") is not None else None,
+                "d3": d3.get("power_state", ""),
+            }
+            samples.append(sample)
+            self.log(f"consumo t={sample['t']:.0f}s bateria={sample['capacity']}% status={sample['status']} "
+                     f"energia={sample['energy_now_wh']}Wh potência={sample['power_w']}W dGPU={sample['d3']}")
+            elapsed = now - t0
+            if elapsed >= planned:
+                break
+            next_t += interval
+            sleep_s = max(0.5, min(interval - ((time.time() - t0) % interval), planned - (time.time() - t0)))
+            time.sleep(sleep_s)
+        summary = summarize_consumption(samples, planned)
+        hand = round(time.time() - t0, 1)
+        summary["wall_s"] = hand
+        bounds = [s["t"] for s in samples]
+        summary["duration_s"] = round(bounds[-1] - bounds[0], 1) if bounds else 0.0
+        ok = (summary["on_battery_all"] and summary["not_charging"] and summary["all_d3cold"]
+              and summary["ok_duration"] and summary["n"] >= 2)
+        self.battery_measure = {"samples": samples, "summary": summary, "planned_s": planned, "ok": ok}
+        avg = summary["avg_w"]
+        self.record("battery.consumo_medido", ok,
+                    f"{summary['n']} amostras em {summary['duration_s']}s: potência média={avg}W "
+                    f"(min={summary['min_w']} max={summary['max_w']}), energia Δ={summary['energy_delta_wh']}Wh, "
+                    f"carga {summary['capacity_start']}%->{summary['capacity_end']}%, "
+                    f"autonomia estimada={summary['projected_h']}h, "
+                    f"em_bateria_sempre={summary['on_battery_all']}, sem_carregar={summary['not_charging']}, "
+                    f"D3cold_em_todas={summary['all_d3cold']}, duração_ok={summary['ok_duration']}",
+                    self.battery_measure)
+        try:
+            (self.artifacts / "battery-consumo.json").write_text(json.dumps(self.battery_measure, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            pass
+        cw = self._cardwire_commands()
+        dgpu = cw["list"].get("dgpu") or {}
+        d3end = self._wait_d3cold(dgpu.get("id", dgpu_id), 15.0, "pós-consumo") if dgpu.get("id") is not None else \
+            {"reached": False, "seconds": 0.0, "samples": [], "final": {"power_state": ""}}
+        self.record("battery.d3cold_apos_consumo", d3end["reached"] is True,
+                    f"D3cold={d3end['reached']} em {d3end['seconds']}s final={d3end['final'].get('power_state', '?')}",
+                    {"d3": d3end})
+
+    def _run_battery_suspend(self, dgpu_id):
+        pids = eco.find_kwin_pids(self.uid)
+        kpid = pids[-1] if pids else None
+        super()._run_suspend(eco.panel_current(), kpid, dgpu_id)
+        ps = self.power_state()
+        prof = eco.read_text("/sys/firmware/acpi/platform_profile")
+        b = ps["battery"]
+        ok = (not ps["on_ac"]) and str(b.get("status", "")).lower() not in ("charging", "full") and prof.lower() == "quiet"
+        self.record("suspend.bateria_e_perfil_quiet", ok,
+                    f"pós-wake: on_ac={ps['on_ac']} status={b.get('status')!r} capacidade={b.get('capacity')}% "
+                    f"perfil={prof!r}",
+                    {"power": ps, "platform_profile": prof})
+
+    # ------------------------------------------------------------------ verify
+    def cmd_verify_battery(self) -> int:
+        st = self.load_state()
+        if not st:
+            print("ERRO: nenhum estado de teste encontrado. Rode ./bin/asustuf-battery-test para armar primeiro.", file=sys.stderr)
+            return 2
+        if st.get("status") not in ("armed", "verifying"):
+            print(f"Nada a verificar: status atual={st.get('status')!r}. Relatório: {st.get('log_dir')}/report.md", file=sys.stderr)
+            return 2
+        if st.get("armed_boot_id") == self.boot_id:
+            print("ERRO: ainda estamos no mesmo boot em que o teste foi armado.\n"
+                  "Reinicie a máquina primeiro (ou use --abort para desarmar e restaurar).", file=sys.stderr)
+            return 2
+
+        self.state_doc = st
+        self.meta = st.get("meta", {})
+        self.results = st.get("results", [])
+        self.counts = st.get("counts", {"PASS": 0, "FAIL": 0, "SKIP": 0})
+        self.use_existing_log_dir(self.meta)
+        self.refresh_user_env()
+        self.log("=" * 78)
+        self.log(f"{self.LABEL} — verificação pós-reboot — boot armado={str(st.get('armed_boot_id',''))[:8]}… "
+                 f"atual={self.boot_id[:8]}…")
+        self.log(f"log dir: {self.log_dir}")
+
+        kpids = []
+        for _ in range(30):
+            kpids = eco.find_kwin_pids(self.uid)
+            if kpids:
+                break
+            time.sleep(0.5)
+        if not kpids:
+            print(f"ERRO: KWin do usuário {self.user} não está rodando. Abra a sessão gráfica e rode novamente.", file=sys.stderr)
+            return 3
+        self.refresh_user_env()
+
+        self.state_doc["status"] = "verifying"
+        self.persist_state()
+
+        fatal = None
+        try:
+            self.record("boot.reboot_confirmado", True,
+                        f"boot armado={str(st.get('armed_boot_id',''))[:8]}… → boot atual={self.boot_id[:8]}…",
+                        {"armed_boot_id": st.get("armed_boot_id"), "current_boot_id": self.boot_id})
+
+            # espera a fonte ser removida (se já estiver na bateria, segue direto)
+            ps0 = self._wait_for_battery()
+            b0 = ps0["battery"]
+            self.record("battery.fonte_bateria", (not ps0["on_ac"]) and str(b0.get("status", "")).lower() not in ("charging", "full"),
+                        f"on_ac={ps0['on_ac']} status={b0.get('status')!r} capacidade={b0.get('capacity')}% "
+                        f"energia={(b0.get('energy_now') or 0)/1e6:.2f}Wh potência={(b0.get('power_now') or 0)/1e6:.2f}W",
+                        ps0)
+            self.record("battery.estado_inicial", (b0.get("capacity") or 0) > 0,
+                        f"{b0.get('name')} {b0.get('status')} {b0.get('capacity')}% "
+                        f"energia={(b0.get('energy_now') or 0)/1e6:.2f}/{(b0.get('energy_full') or 0)/1e6:.2f}Wh "
+                        f"ciclos={b0.get('cycle_count')} potência={(b0.get('power_now') or 0)/1e6:.2f}W",
+                        ps0)
+
+            # checks de boot/Eco/cardwire/sessão/D3cold/kernel já validados
+            super().run_verify_checks()
+
+            # ---------- política Optimized real em bateria ----------
+            plan = self._helper(["policy", "--dry-run"], timeout=30)
+            actions = [(s.get("action"), s.get("mode") or s.get("profile")) for s in (plan.get("steps") or [])
+                       if isinstance(s, dict)]
+            self.record("battery.politica_plano",
+                        plan.get("ok") is True and plan.get("policy") == "optimized-battery"
+                        and ("cardwire", "integrated") in actions and ("asus_profile", "Quiet") in actions,
+                        f"policy={plan.get('policy')!r} ac_online={plan.get('ac_online')} ações={actions}",
+                        plan)
+            ex = self._helper(["policy", "--execute"], timeout=120)
+            prof = eco.read_text("/sys/firmware/acpi/platform_profile")
+            for _ in range(8):
+                if prof.lower() == "quiet":
+                    break
+                time.sleep(0.5)
+                prof = eco.read_text("/sys/firmware/acpi/platform_profile")
+            cw = self._cardwire_commands()
+            dgpu = cw["list"].get("dgpu") or {}
+            ok_exec = (ex.get("ok") is True and prof.lower() == "quiet"
+                       and cw["get"]["parsed"]["mode_lower"] == "integrated" and dgpu.get("blocked") is True)
+            self.record("battery.politica_executada", ok_exec,
+                        f"helper ok={ex.get('ok')} perfil_plataforma={prof!r} "
+                        f"cardwire={cw['get']['parsed']['mode']!r} dGPU_bloqueada={dgpu.get('blocked')!r}",
+                        {"helper": ex, "platform_profile": prof, "cardwire_get": cw["get"], "dgpu": dgpu})
+            dgid = dgpu.get("id")
+            if dgid is not None:
+                d3pol = self._wait_d3cold(dgid, 20.0, "pós-política")
+            else:
+                d3pol = {"reached": False, "seconds": 0.0, "samples": [], "final": {"power_state": ""}}
+            self.record("battery.d3cold_pos_politica", d3pol["reached"] is True,
+                        f"D3cold={d3pol['reached']} em {d3pol['seconds']}s final={d3pol['final'].get('power_state', '?')}",
+                        {"d3": d3pol})
+
+            # ---------- consumo ----------
+            if float(self.args.minutes) > 0:
+                self._measure_battery(float(self.args.minutes), dgid)
+            else:
+                self.record("battery.consumo_medido", True, "SKIP: medição de consumo desativada (--minutes 0)", skipped=True)
+
+            # ---------- suspensão opcional (padrão: ativa) ----------
+            if not self.args.no_suspend:
+                cw2 = self._cardwire_commands()
+                dgid2 = (cw2["list"].get("dgpu") or {}).get("id", dgid)
+                self._run_battery_suspend(dgid2)
+            else:
+                self.record("suspend.bateria", True, "SKIP: suspensão desativada por --no-suspend", skipped=True)
+
+            # ---------- estado final ----------
+            ps_end = self.power_state()
+            prof_end = eco.read_text("/sys/firmware/acpi/platform_profile")
+            cw_end = self._cardwire_commands()
+            dg_end = cw_end["list"].get("dgpu") or {}
+            dgid_end = dg_end.get("id")
+            d3_end = self._wait_d3cold(dgid_end, 20.0, "final") if dgid_end is not None else \
+                {"reached": False, "seconds": 0.0, "samples": [], "final": {"power_state": ""}}
+            sess = self._session_snapshot()
+            jerr = self._session_journal_errors(sess.get("kwin_pid"))
+            sup = sess["kwin_support"]
+            rndr = f"{sup.get('vendor', '')} / {sup.get('renderer', '')}"
+            dmesg_lines = self._read_dmesg()
+            crit, warn, benign = eco.classify_dmesg_lines(dmesg_lines)
+            b_end = ps_end["battery"]
+            final_ok = (not ps_end["on_ac"] and str(b_end.get("status", "")).lower() not in ("charging", "full")
+                        and prof_end.lower() == "quiet"
+                        and cw_end["get"]["parsed"]["mode_lower"] == "integrated" and dg_end.get("blocked") is True
+                        and d3_end["reached"] is True
+                        and sess["panel"] == "igpu" and sess["kscreen"].get("ok") is True
+                        and "intel" in rndr.lower() and "eDP-1" in sup.get("outputs", [])
+                        and jerr["ok"] and len(crit) == 0)
+            self.record("battery.estado_final", final_ok,
+                        f"on_ac={ps_end['on_ac']} bateria={b_end.get('capacity')}% status={b_end.get('status')!r} "
+                        f"perfil={prof_end!r} cardwire={cw_end['get']['parsed']['mode']!r} bloqueada={dg_end.get('blocked')!r} "
+                        f"D3cold={d3_end['reached']} painel={sess['panel']} kwin={sess.get('kwin_pid')} renderer={rndr!r} "
+                        f"erros_saida={len(jerr['kwin_errors'])+len(jerr['uid_no_outputs'])} dmesg_crit={len(crit)}",
+                        {"power": ps_end, "platform_profile": prof_end, "cardwire_get": cw_end["get"],
+                         "dgpu": dg_end, "d3": d3_end, "session": sess, "journal": jerr,
+                         "dmesg_critical": crit[:20], "dmesg_warnings": warn[:20]})
+        except Exception as e:
+            fatal = f"verify: {type(e).__name__}: {e}"
+            self.fatal_error = fatal
+            self.log(f"ERRO na verificação: {fatal}\n{traceback.format_exc()}", level="ERRO")
+            try:
+                self.record("verify.excecao", False, fatal)
+            except Exception:
+                pass
+        finally:
+            cleanup = self.safe_restore(self.meta)
+            self._record_cleanup(cleanup)
+            try:
+                kwin_now = eco.find_kwin_pids(self.uid)
+                panel_now = eco.panel_current()
+                br = eco.brightness_info()
+                rest_ok = bool(kwin_now) and panel_now == "igpu" and bool(br) and br.get("cur", 0) > 0
+                self.record("cleanup.sessao_intacta", rest_ok,
+                            f"após restaurar: kwin={kwin_now[-1] if kwin_now else None} painel={panel_now} brilho={br.get('pct')}%",
+                            {"kwin_pids": kwin_now, "panel": panel_now, "brightness": br})
+            except Exception as e:
+                self.record("cleanup.sessao_intacta", False, f"erro ao conferir sessão pós-cleanup: {e}")
+            all_cleanup = all(bool(v) for v in cleanup.values()) if cleanup else False
+            self.state_doc["cleanup_ok"] = all_cleanup
+            self.state_doc["cleanup"] = cleanup
+            self.state_doc["finished_iso"] = now_iso()
+            self.state_doc["fatal_error"] = fatal
+            fails = [r for r in self.results if r["status"] == "FAIL"]
+            if fatal:
+                status = "failed"
+            elif not fails and all_cleanup:
+                status = "passed"
+            else:
+                status = "completed_with_failures"
+            self.state_doc["status"] = status
+            self.write_report(status, fatal)
+            self.persist_state()
+            self.print_summary(status)
+        return 0 if (not fatal and not any(r["status"] == "FAIL" for r in self.results)) else 1
+
+    # ------------------------------------------------------------------ abort/status minor overrides
+    def cmd_status(self) -> int:
+        st = self.load_state()
+        if not st:
+            print("Nenhum teste na bateria registrado.")
+            return 0
+        if st.get("status") == "armed":
+            mode = "ARMADO (aguardando reboot)" if st.get("armed_boot_id") == self.boot_id else "ARMADO (reboot feito — pronto para verificar)"
+        else:
+            mode = st.get("status")
+        print(f"Status: {mode}")
+        print(f"Boot armado: {st.get('armed_boot_id')}  boot atual: {self.boot_id}")
+        print(f"Log dir: {st.get('log_dir')}")
+        print(f"Resultados: {st.get('counts')}")
+        print(f"Relatório: {st.get('log_dir')}/report.md")
+        return 0
+
+    # ------------------------------------------------------------------ report
+    def write_report(self, status: str, fatal_error: str | None = None):
+        if self.log_dir is None:
+            return
+        backup = (self.meta or {}).get("backup", {})
+        counts = self.counts
+        lines: list[str] = []
+        lines.append("# Teste na bateria — ASUS TUF FX507VV\n")
+        lines.append(f"- **Status:** `{status}`")
+        lines.append(f"- **Criado:** {self.state_doc.get('created_iso')}  **Atualizado:** {now_iso()}")
+        lines.append(f"- **Boot armado:** `{self.state_doc.get('armed_boot_id')}`  **Boot atual:** `{self.boot_id}`")
+        lines.append(f"- **Modelo / BIOS / kernel:** {backup.get('model', '?')} / {backup.get('bios', '?')} / {backup.get('kernel', '?')}")
+        lines.append(f"- **Driver NVIDIA / cardwire:** {backup.get('nvidia_driver', '?')} / {backup.get('cardwire_version', '?')}")
+        lines.append(f"- **Display manager:** `{backup.get('dm_unit', '?')}`  **Perfil base:** `{backup.get('platform_profile', '?')}`")
+        lines.append(f"- **Log dir:** `{self.log_dir}`")
+        lines.append(f"- **Resultados:** PASS={counts.get('PASS', 0)}  FAIL={counts.get('FAIL', 0)}  SKIP={counts.get('SKIP', 0)}")
+        if self.state_doc.get("cleanup_ok") is not None:
+            lines.append(f"- **Limpeza/restauração:** {'OK' if self.state_doc.get('cleanup_ok') else 'COM PENDÊNCIAS'}")
+        if fatal_error:
+            lines.append(f"- **ERRO:** {fatal_error}")
+        lines.append("")
+
+        fails = [r for r in self.results if r["status"] == "FAIL"]
+        lines.append("## Resumo\n")
+        if status == "armed":
+            lines.append("Teste armado. O `cardwired` iniciará antes do display manager com modo `Integrated` "
+                         "persistido. Você pode reiniciar já na bateria ou na tomada; após o login, rode "
+                         "`./bin/asustuf-battery-test` novamente e, se o carregador ainda estiver conectado, "
+                         "o script aguardará você desconectá-lo.\n")
+            pw = backup.get("power_at_setup") or {}
+            b = pw.get("battery") or {}
+            lines.append(f"- Fonte no setup: {'AC' if pw.get('on_ac') else 'bateria'}; bateria {b.get('capacity')}% "
+                         f"({b.get('status')}); perfil {backup.get('platform_profile')!r}")
+            lines.append("")
+        elif fails:
+            lines.append(f"Foram registradas **{len(fails)} falhas**:\n")
+            for r in fails[:15]:
+                lines.append(f"- `{r['test']}` — {r['summary']}")
+            if len(fails) > 15:
+                lines.append(f"- … e mais {len(fails) - 15} falhas")
+            lines.append("")
+        else:
+            lines.append("Nenhuma falha registrada.\n")
+
+        # destaques da bateria
+        by_name = {r["test"]: r for r in self.results}
+        lines.append("## Destaques\n")
+        for name in ("battery.fonte_bateria", "battery.estado_inicial", "battery.politica_plano",
+                     "battery.politica_executada", "battery.d3cold_pos_politica", "battery.consumo_medido",
+                     "battery.d3cold_apos_consumo", "battery.estado_final"):
+            if name in by_name:
+                r = by_name[name]
+                lines.append(f"- **`{name}` — {r['status']}:** {r['summary']}")
+        susp = [r for r in self.results if r["test"].startswith("suspend.")]
+        if susp:
+            lines.append("")
+            lines.append("### Suspensão na bateria\n")
+            for r in susp:
+                lines.append(f"- `{r['test']}` **{r['status']}** — {r['summary']}")
+        lines.append("")
+
+        # achados automáticos
+        findings: list[str] = []
+        if "battery.politica_executada" in by_name and by_name["battery.politica_executada"]["status"] == "FAIL":
+            ex = (by_name["battery.politica_executada"].get("data") or {}).get("helper") or {}
+            findings.append("**Política Optimized na bateria falhou:** helper_ok="
+                            f"{ex.get('ok')}; perfil efetivo={eco.read_text('/sys/firmware/acpi/platform_profile')!r}. "
+                            "Ver `battery.politica_executada` (pode ser conflito PPD/asusd ou asusctl).")
+        if "battery.consumo_medido" in by_name and by_name["battery.consumo_medido"]["status"] == "FAIL":
+            bm = by_name["battery.consumo_medido"].get("data") or {}
+            s = bm.get("summary") or {}
+            findings.append("**Medição de consumo/estado falhou:** "
+                            f"em_bateria_sempre={s.get('on_battery_all')}, D3cold_em_todas={s.get('all_d3cold')}, "
+                            f"duração_ok={s.get('ok_duration')}; ver `artifacts/battery-consumo.json`.")
+        if "battery.estado_final" in by_name and by_name["battery.estado_final"]["status"] == "FAIL":
+            findings.append("**Estado final na bateria não ficou estável:** ver detalhes no resultado e no dmesg.")
+        cleanup_fails = [r["test"] for r in self.results if r["test"].startswith("cleanup.") and r["status"] == "FAIL"]
+        if cleanup_fails:
+            findings.append("**Limpeza/restauração com pendências:** " + ", ".join(cleanup_fails))
+        if findings:
+            lines.append("## Achados e interpretação (automático)\n")
+            for f in findings:
+                lines.append(f"- {f}")
+            lines.append("")
+
+        # resultados completos
+        lines.append("## Resultados\n")
+        lines.append("| Teste | Status | Resumo |")
+        lines.append("|---|---|---|")
+        for r in self.results:
+            lines.append(f"| `{r['test']}` | {r['status']} | {str(r['summary']).replace('|', '/')[:600]} |")
+        lines.append("")
+
+        if backup:
+            lines.append("## Snapshot / estado original\n")
+            lines.append(f"- `/etc/cardwire` existia: {backup.get('dirs', {}).get('etc', {}).get('existed')}; "
+                         f"`/var/lib/cardwire` existia: {backup.get('dirs', {}).get('var', {}).get('existed')}")
+            lines.append(f"- cardwired: enabled={backup.get('cardwired_enabled')!r} active={backup.get('cardwired_active')!r}")
+            lines.append(f"- nvidia-powerd active={backup.get('nvidia_powerd_active')!r}; painel={backup.get('panel')}; "
+                         f"brilho basal={backup.get('brightness', {}).get('pct')}%")
+            lines.append(f"- perfil de plataforma basal={backup.get('platform_profile')!r}; "
+                         f"fonte no setup={'AC' if (backup.get('power_at_setup') or {}).get('on_ac') else 'bateria'}")
+            lines.append("")
+
+        # resumo do consumo com amostras
+        if self.battery_measure:
+            sm = self.battery_measure.get("summary") or {}
+            lines.append("## Consumo medido\n")
+            lines.append(f"- Amostras: {sm.get('n')} em {sm.get('duration_s')}s; potência média={sm.get('avg_w')}W "
+                         f"(min={sm.get('min_w')}W, max={sm.get('max_w')}W); Δenergia={sm.get('energy_delta_wh')}Wh; "
+                         f"carga {sm.get('capacity_start')}%→{sm.get('capacity_end')}%; autonomia estimada={sm.get('projected_h')}h; "
+                         f"D3cold em todas as amostras={sm.get('all_d3cold')}")
+            lines.append("")
+            lines.append("| t (s) | fonte | status | carga | energia (Wh) | potência (W) | dGPU |")
+            lines.append("|---|---|---|---|---|---|---|")
+            for s in self.battery_measure.get("samples", []):
+                lines.append(f"| {s.get('t')} | {'AC' if s.get('on_ac') else 'bateria'} | {s.get('status')} | "
+                             f"{s.get('capacity')}% | {s.get('energy_now_wh')} | {s.get('power_w')} | {s.get('d3')} |")
+            lines.append("")
+
+        lines.append("## Arquivos\n")
+        lines.append(f"- Log: `{self.log_path}`")
+        lines.append(f"- Relatório: `{self.log_dir / 'report.md'}` e `{self.log_dir / 'report.json'}`")
+        lines.append(f"- Artefatos: `{self.artifacts}/`")
+        lines.append(f"- Snapshot: `{self.snapshot_dir}/` (root-only)")
+        lines.append("")
+        lines.append("## Observações\n")
+        lines.append("- O teste restaura ao final o estado anterior (cardwire, drop-ins, serviço, nvidia-powerd, "
+                     "brilho e perfil de plataforma). A sessão atual permanece no iGPU até logout/reboot.")
+        lines.append("- A transição física AC↔bateria é feita por você (desconectar o carregador). Este teste cobre "
+                     "a ida para a bateria, a política Optimized real, o consumo e (por padrão) uma suspensão RTC; "
+                     "a volta para AC não é testada aqui.")
+        lines.append("")
+
+        report_md = "\n".join(lines) + "\n"
+        payload = {
+            "status": status, "fatal_error": fatal_error, "created": self.state_doc.get("created_iso"),
+            "updated": now_iso(), "armed_boot_id": self.state_doc.get("armed_boot_id"),
+            "current_boot_id": self.boot_id, "counts": counts, "results": self.results,
+            "meta": self.meta, "battery_measure": self.battery_measure,
+            "cleanup_ok": self.state_doc.get("cleanup_ok"), "cleanup": self.state_doc.get("cleanup"),
+        }
+        try:
+            (self.log_dir / "report.md").write_text(report_md)
+            (self.log_dir / "report.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n")
+        except Exception as e:
+            print(f"ERRO ao escrever relatório: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------- self-test
+def run_self_test() -> int:
+    passes, fails = [], []
+
+    def check(name, cond, detail=""):
+        (passes if cond else fails).append(name)
+        print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+
+    p = subprocess.run([sys.executable, "-m", "py_compile", str(Path(__file__).resolve())],
+                       capture_output=True, text=True)
+    check("py_compile asustuf-battery-test", p.returncode == 0, p.stderr.strip()[:200])
+    check("arquivo executável", os.access(Path(__file__).resolve(), os.X_OK))
+    check("módulo eco-boot importado", hasattr(eco, "EcoBootTest") and hasattr(eco, "monotonic_seconds"))
+    check("perfil de plataforma mapeia Quiet/Balanced/Performance",
+          platform_profile_to_choice("quiet") == "Quiet" and platform_profile_to_choice("balanced") == "Balanced"
+          and platform_profile_to_choice("performance") == "Performance")
+    fake = [
+        {"t": 0.0, "on_ac": False, "status": "Discharging", "capacity": 90, "energy_now_wh": 50.0,
+         "power_w": 10.0, "d3": "D3cold"},
+        {"t": 60.0, "on_ac": False, "status": "Discharging", "capacity": 89, "energy_now_wh": 49.84,
+         "power_w": 10.0, "d3": "D3cold"},
+    ]
+    sm = summarize_consumption(fake, 60.0)
+    check("resumo de consumo (média/Δenergia/autonomia/D3cold)",
+          sm["avg_w"] == 10.0 and abs(sm["energy_delta_wh"] - 0.16) < 1e-6 and sm["all_d3cold"]
+          and sm["on_battery_all"] and sm["not_charging"] and sm["ok_duration"] and sm["elapsed_s"] == 60.0, str(sm))
+    bad = summarize_consumption([dict(fake[0], d3="D0"), dict(fake[1], on_ac=True, status="Charging")], 60.0)
+    check("resumo detecta D0 ou carregador religado", not bad["all_d3cold"] and not bad["on_battery_all"] and not bad["not_charging"])
+    if HELPER.is_file():
+        rc, out, err = eco.run_cmd([str(HELPER), "--root", str(ROOT), "policy", "--dry-run", "--simulate-ac", "0"], timeout=20)
+        try:
+            plan = json.loads(out)
+        except Exception:
+            plan = {}
+        acts = [(s.get("action"), s.get("mode") or s.get("profile")) for s in (plan.get("steps") or []) if isinstance(s, dict)]
+        check("helper: plano simulado em bateria = optimized-battery + Integrated + Quiet",
+              plan.get("ok") is True and plan.get("policy") == "optimized-battery"
+              and ("cardwire", "integrated") in acts and ("asus_profile", "Quiet") in acts, str(acts))
+    else:
+        check("helper compilado", False, str(HELPER))
+    print(f"\nSELF-TEST: {len(passes)} PASS, {len(fails)} FAIL")
+    return 0 if not fails else 1
+
+
+def ensure_root(argv: list[str]) -> None:
+    if os.geteuid() == 0:
+        return
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except Exception:
+        user = os.environ.get("USER", "turie")
+    env_user = os.environ.get("ASUSTUF_USER") or user
+    script = str(Path(__file__).resolve())
+    cmd = ["sudo", "-E", "env", f"ASUSTUF_USER={env_user}", f"ASUSTUF_ROOT={ROOT}", sys.executable, script, *argv]
+    os.execvp("sudo", cmd)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--reboot", action="store_true", help="no setup, reinicia automaticamente após armar")
+    ap.add_argument("--abort", action="store_true", help="desarma e restaura o snapshot sem reiniciar/verificar")
+    ap.add_argument("--status", action="store_true", help="mostra o estado do teste")
+    ap.add_argument("--no-suspend", action="store_true", help="não executa o ciclo de suspensão RTC (padrão: executa)")
+    ap.add_argument("--minutes", type=float, default=2.0, help="minutos de medição de consumo (padrão 2; 0 desliga)")
+    ap.add_argument("--wait-battery", type=float, default=300.0, help="segundos aguardando o carregador ser desconectado (padrão 300)")
+    ap.add_argument("--d3cold-wait", type=float, default=eco.D3COLD_TIMEOUT_S, help=f"segundos aguardando D3cold (padrão {eco.D3COLD_TIMEOUT_S})")
+    ap.add_argument("--self-test", action="store_true", help="executa testes internos sem tocar no hardware e sai")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    ensure_root(sys.argv[1:])
+
+    t = BatteryTest(args)
+    if args.status:
+        return t.cmd_status()
+    if args.abort:
+        return t.cmd_abort()
+
+    st = t.load_state()
+    if st and st.get("status") in ("armed", "verifying") and st.get("armed_boot_id") != t.boot_id:
+        return t.cmd_verify_battery()
+    if st and st.get("status") in ("armed", "arming", "verifying") and st.get("armed_boot_id") == t.boot_id:
+        if args.reboot:
+            print("Já existe teste armado neste boot; reinicie para verificar.")
+            return 2
+        print("Já existe um teste armado neste boot. Reinicie a máquina e rode novamente para verificar, ou use --abort para desarmar.")
+        return 2
+    return t.cmd_setup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

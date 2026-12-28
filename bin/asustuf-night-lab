@@ -2367,10 +2367,12 @@ def run_self_test() -> int:
         check(f"sh -n {sh}", p.returncode == 0, p.stderr.strip())
     # python syntax
     p = subprocess.run([sys.executable, "-m", "py_compile", str(ROOT / "bin/asustuf-gamevisual"),
-                        str(ROOT / "bin/asustuf-eco-boot"), str(Path(__file__).resolve())],
+                        str(ROOT / "bin/asustuf-eco-boot"), str(ROOT / "bin/asustuf-battery-test"),
+                        str(Path(__file__).resolve())],
                        capture_output=True, text=True)
-    check("py_compile asustuf-gamevisual, asustuf-eco-boot e asustuf-night-lab", p.returncode == 0, p.stderr.strip()[:200])
-    check("bin/asustuf-eco-boot presente e executável", os.access(ROOT / "bin/asustuf-eco-boot", os.X_OK))
+    check("py_compile asustuf-gamevisual, eco-boot, battery-test e night-lab", p.returncode == 0, p.stderr.strip()[:200])
+    check("bin/asustuf-eco-boot e bin/asustuf-battery-test presentes e executáveis",
+          os.access(ROOT / "bin/asustuf-eco-boot", os.X_OK) and os.access(ROOT / "bin/asustuf-battery-test", os.X_OK))
     print(f"\nSELF-TEST: {len(passes)} PASS, {len(fails)} FAIL")
     return 0 if not fails else 1
 
