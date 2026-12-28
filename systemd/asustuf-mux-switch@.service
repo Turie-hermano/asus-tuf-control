@@ -6,6 +6,7 @@ Documentation=file:///usr/share/doc/asus-tuf-control/README.md file:///usr/local
 ConditionPathExists=|/usr/lib/asus-tuf-mux/bin/asustuf-mux-switch
 ConditionPathExists=|/usr/local/lib/asus-tuf-mux/bin/asustuf-mux-switch
 ConditionPathExists=|/usr/local/lib/asustuf/bin/asustuf-mux-switch
+ConditionPathExists=|/usr/local/lib/asustuf-control/bin/asustuf-mux-switch
 ConditionPathExists=|/opt/asus-tuf-mux/bin/asustuf-mux-switch
 
 [Service]
@@ -21,7 +22,7 @@ Type=oneshot
 # da troca, com o painel sem dono.
 ExecStart=/bin/sh -c '\
 case "$1" in igpu|dgpu) ;; *) echo "target must be igpu or dgpu" >&2; exit 2 ;; esac; \
-for d in /usr/lib/asus-tuf-mux /usr/local/lib/asus-tuf-mux /usr/local/lib/asustuf /opt/asus-tuf-mux; do \
+for d in /usr/lib/asus-tuf-mux /usr/local/lib/asus-tuf-mux /usr/local/lib/asustuf /usr/local/lib/asustuf-control /opt/asus-tuf-mux; do \
     [ -x "$d/bin/asustuf-mux-switch" ] && self="$d/bin/asustuf-mux-switch" && break; \
 done; \
 [ -n "$self" ] || { echo "asustuf-mux-switch is not installed" >&2; exit 3; }; \

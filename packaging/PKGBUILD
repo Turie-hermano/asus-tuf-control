@@ -1,19 +1,16 @@
-# Maintainer: turiehermano24-tech
-# Esqueleto experimental para CachyOS/Arch (não testado com makepkg neste
-# ambiente; ver packaging/README.md). A via de desenvolvimento continua sendo
-# ./bin/asustuf-build-all + ./bin/asustuf-control.
+# Driver de MUX ao vivo (asus-tuf-control) — esqueleto experimental Arch/CachyOS.
+# O software/Armoury recriado fica no repositório separado `asus-tuf-armoury`,
+# que depende deste pacote (driver obrigatório). Ver packaging/README.md.
 
 pkgname=asus-tuf-control
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Central de controle Linux e módulo de MUX (DKMS) para ASUS TUF Gaming F15 FX507VV"
+pkgdesc="Driver de MUX ao vivo para ASUS TUF FX507VV: módulo asustufmux (DKMS) e scripts asustuf-mux-*"
 arch=('x86_64')
-url="https://github.com/turiehermano24-tech/asus-tuf-mux"
+url="https://github.com/turiehermano24-tech/asus-tuf-control"
 license=('MIT')
-depends=('cardwire' 'asusctl' 'power-profiles-daemon' 'flatpak' 'kscreen' 'python'
-         'python-dbus' 'qt6-declarative' 'kirigami' 'lcms2' 'libdrm' 'polkit'
-         'dkms' 'kmod' 'zstd')
-makedepends=('rust' 'gcc' 'pkgconf' 'qt6-base' 'qt6-tools' 'git')
+depends=('dkms' 'kmod' 'zstd' 'python' 'pciutils')
+makedepends=('git')
 optdepends=('nvidia-open: módulos open da NVIDIA que exportam nvidia_get_rm_ops'
             'nvidia-open-dkms: variante DKMS dos módulos open da NVIDIA'
             'linux-cachyos-nvidia-open: variante CachyOS dos módulos open'
@@ -21,53 +18,28 @@ optdepends=('nvidia-open: módulos open da NVIDIA que exportam nvidia_get_rm_ops
             'linux-cachyos-headers: headers para compilar o módulo no CachyOS'
             'acpi_call-dkms: leitura ACPI opcional MXDS/MXDM no preflight')
 install="${pkgname}.install"
-source=("git+https://github.com/turiehermano24-tech/asus-tuf-mux.git#branch=asus-tuf-fx507vv")
+source=("git+https://github.com/turiehermano24-tech/asus-tuf-control.git#branch=asus-tuf-fx507vv")
 sha256sums=('SKIP')
 
-build() {
-  cd "$srcdir/asus-tuf-mux"
-  export PATH="$HOME/.cargo/bin:$PATH"
-  sh bin/asustuf-build-all
-}
-
 package() {
-  local libdir="$pkgdir/usr/local/lib/asustuf"
+  local libdir="$pkgdir/usr/local/lib/asustuf-control"
   local dkmsdir="$pkgdir/usr/src/asustufmux-$pkgver"
   local entry name target
-  cd "$srcdir/asus-tuf-mux"
+  cd "$srcdir/asus-tuf-control"
 
-  install -d "$libdir" \
+  install -d "$libdir/bin" "$libdir/kernel" \
     "$pkgdir/usr/local/bin" \
-    "$pkgdir/usr/share/applications" \
-    "$pkgdir/usr/lib/systemd/user" \
     "$pkgdir/usr/lib/systemd/system" \
     "$pkgdir/usr/share/doc/$pkgname" \
     "$pkgdir/usr/share/licenses/$pkgname"
 
-  # Árvore de runtime. Os scripts e o daemon encontram a raiz a partir do
-  # próprio caminho real; /usr/local/lib/asustuf também é o fallback compilado
-  # em daemon/src/lib.rs e ui/backend.cpp.
-  cp -a bin gamevisual tools docs README.md LICENSE "$libdir/"
-  rm -rf "$libdir/bin/__pycache__"
-  install -d "$libdir/build" \
-    "$libdir/daemon/target/release" \
-    "$libdir/ui" \
-    "$libdir/kernel"
-  install -m755 build/drm-lut build/mk-icc build/asustuf-control "$libdir/build/"
-  install -m755 daemon/target/release/asustufd daemon/target/release/asustuf-helper \
-    "$libdir/daemon/target/release/"
-  cp -a ui/qml "$libdir/ui/"
-
-  # Fontes do módulo para a árvore de runtime (o preflight/status leem a ABI
-  # de kernel/asustufmux.c); sem .ko/.o/nvidia.symvers gerados.
-  install -m644 kernel/asustufmux.c "$libdir/kernel/"
-  install -m644 kernel/Makefile "$libdir/kernel/"
-  install -m644 kernel/dkms.conf "$libdir/kernel/"
+  # Scripts de driver (preflight/status/switch/fallback WMI) e fontes.
+  install -m755 bin/asustuf-mux-preflight bin/asustuf-mux-status \
+    bin/asustuf-mux-switch bin/asustuf-mux-reboot-wmi "$libdir/bin/"
+  install -m644 kernel/asustufmux.c kernel/Makefile kernel/dkms.conf "$libdir/kernel/"
   install -m755 kernel/gen-symvers.sh "$libdir/kernel/"
 
-  # Fontes DKMS em /usr/src/asustufmux-<pkgver>, casando com PACKAGE_NAME-
-  # PACKAGE_VERSION em dkms.conf. O módulo é compilado no install/rebuild do
-  # DKMS para cada kernel; nenhum .ko é empacotado.
+  # Fontes DKMS em /usr/src/asustufmux-<pkgver> (sem .ko/.o/nvidia.symvers).
   install -Dm644 kernel/asustufmux.c "$dkmsdir/asustufmux.c"
   install -Dm644 kernel/Makefile "$dkmsdir/Makefile"
   install -Dm644 kernel/dkms.conf "$dkmsdir/dkms.conf"
@@ -76,34 +48,22 @@ package() {
          -e "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$pkgver\"/" \
          "$dkmsdir/dkms.conf"
 
-  install -m644 packaging/asustuf-control.desktop "$pkgdir/usr/share/applications/"
-  install -m644 systemd/asustufd.service "$pkgdir/usr/lib/systemd/user/"
   install -m644 systemd/asustuf-mux-switch@.service "$pkgdir/usr/lib/systemd/system/"
   install -m644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -m644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  for d in arquitetura recuperacao validacao; do
+    [ -f "docs/$d.md" ] && install -m644 "docs/$d.md" "$pkgdir/usr/share/doc/$pkgname/$d.md"
+  done
 
-  # Python resolve __file__ com Path.resolve(), então symlink direto preserva
-  # a raiz real (/usr/local/lib/asustuf) para asustuf-battery-test/eco-boot.
-  ln -sf /usr/local/lib/asustuf/bin/asustuf-gamevisual "$pkgdir/usr/local/bin/asustuf-gamevisual"
-  ln -sf /usr/local/lib/asustuf/bin/asustuf-brightness "$pkgdir/usr/local/bin/asustuf-brightness"
-  ln -sf /usr/local/lib/asustuf/bin/asustuf-battery-test "$pkgdir/usr/local/bin/asustuf-battery-test"
-  ln -sf /usr/local/lib/asustuf/bin/asustuf-eco-boot "$pkgdir/usr/local/bin/asustuf-eco-boot"
-  ln -sf /usr/local/lib/asustuf/daemon/target/release/asustuf-helper "$pkgdir/usr/local/bin/asustuf-helper"
-  ln -sf /usr/local/lib/asustuf/build/drm-lut "$pkgdir/usr/local/bin/asustuf-drm-lut"
-
-  # Scripts shell calculam a raiz com dirname "$0"/..; um symlink direto em
-  # /usr/local/bin faria a raiz virar /usr/local (quebrando asustuf-control e
-  # o fallback para o módulo). Wrappers preservam o caminho real do script.
+  # Scripts shell calculam a raiz por $0/..: wrappers preservam o caminho real.
   for entry in \
-      "asustuf-control:bin/asustuf-control" \
-      "asustuf-night-run:bin/asustuf-night-run" \
       "asustuf-mux-preflight:bin/asustuf-mux-preflight" \
       "asustuf-mux-status:bin/asustuf-mux-status" \
       "asustuf-mux-switch:bin/asustuf-mux-switch" \
       "asustuf-mux-reboot-wmi:bin/asustuf-mux-reboot-wmi"; do
     name="${entry%%:*}"
     target="${entry#*:}"
-    printf '#!/bin/sh\nexec /usr/local/lib/asustuf/%s "$@"\n' "$target" \
+    printf '#!/bin/sh\nexec /usr/local/lib/asustuf-control/%s "$@"\n' "$target" \
       > "$pkgdir/usr/local/bin/$name"
     chmod 755 "$pkgdir/usr/local/bin/$name"
   done

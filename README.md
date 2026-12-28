@@ -1,4 +1,15 @@
-# asus-tuf-mux
+# asus-tuf-control
+
+> **Driver de MUX ao vivo para o ASUS TUF FX507VV.** Este repositório contém o
+> módulo de kernel `asustufmux` (RM da NVIDIA open, ABI `620.85.02`), os scripts
+> de preflight/status/troca ao vivo/fallback WMI e a documentação do driver.
+> O **Armoury recriado / TUF Control** (UI Qt6/QML + Kirigami, daemon Rust,
+> helper, GameVisual, áudio, bateria, brilho por modo e testes de software) está
+> no repositório separado
+> **[asus-tuf-armoury](https://github.com/turiehermano24-tech/asus-tuf-armoury)**,
+> que usa este driver como dependência obrigatória (submódulo/`asus-tuf-control`).
+> A cópia de software que ainda aparece neste histórico monorepo está migrando
+> para o novo repositório; a fonte de verdade do software é `asus-tuf-armoury`.
 
 Adaptação experimental do [predator-mux](reference/predator-mux-main/) para o
 **ASUS TUF Gaming F15 FX507VV** (BIOS FX507VV.332, Intel UHD + RTX 4060 Laptop,

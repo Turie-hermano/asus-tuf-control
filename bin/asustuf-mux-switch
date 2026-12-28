@@ -52,8 +52,18 @@ fi
 BINDIR=$(dirname -- "$MUX_SELF")
 ROOTDIR=$(CDPATH= cd -- "$BINDIR/.." && pwd)
 DIR="$ROOTDIR/kernel"
-BRIGHTNESS_TOOL="$BINDIR/asustuf-brightness"
 BRIGHTNESS_STATE="${ASUSTUF_BRIGHTNESS_STATE:-/var/lib/asustuf-mux/brightness.json}"
+# O asustuf-brightness é do repositório de software (asus-tuf-armoury); no
+# layout monorepo fica no mesmo bin/, no pacote vem do /usr/local/bin ou PATH.
+if [ -n "${ASUSTUF_BRIGHTNESS_TOOL:-}" ] && [ -x "$ASUSTUF_BRIGHTNESS_TOOL" ]; then
+    BRIGHTNESS_TOOL="$ASUSTUF_BRIGHTNESS_TOOL"
+elif [ -x "$BINDIR/asustuf-brightness" ]; then
+    BRIGHTNESS_TOOL="$BINDIR/asustuf-brightness"
+elif command -v asustuf-brightness >/dev/null 2>&1; then
+    BRIGHTNESS_TOOL=$(command -v asustuf-brightness)
+else
+    BRIGHTNESS_TOOL="$BINDIR/asustuf-brightness"
+fi
 LOGDIR="${ASUSTUF_MUX_LOG_DIR:-/var/log/asus-tuf-mux}"
 mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
 
