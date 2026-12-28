@@ -91,14 +91,52 @@ Executada no final da verificação, em falha ou em `--abort`:
 5. restaura `nvidia-powerd` e o brilho basal;
 6. confere a sessão (KWin vivo, painel iGPU, brilho > 0).
 
-Observações:
+## Resultado do 1º run (2026-12-28, boot `6afcc1fa`, log `eco-boot-20261228-151737`)
+
+**Eco no boot validado:** o `cardwired` iniciou antes do display manager e a
+dGPU atingiu **D3cold já na primeira leitura** após o login.
+
+- **Ordem de boot:** `cardwired` ativo em **5,623 s** (monotônico), antes do
+  `plasmalogin.service` em **5,644 s** e da primeira linha do KWin do usuário
+  em **15,471 s**; journal do `cardwired` com `Switched to Integrated` e sem
+  fallback para Hybrid.
+- **cardwire:** modo `Integrated`, `experimental-nvidia-block=true`,
+  `battery-auto-switch=false`, dGPU `blocked=true`; processo do usuário recebeu
+  `ENOENT` em `/dev/nvidiactl`, `/dev/nvidia0` e `/dev/dri/renderD129`,
+  `nvidia-smi` retornou rc 9; `nvidia-powerd` ficou `inactive`.
+- **Sessão:** KWin PID 2053 no renderer `Intel / Mesa Intel(R) Graphics
+  (RPL-P)`, saída `eDP-1` habilitada no `kscreen-doctor`, painel em
+  `card1-eDP-1` (iGPU), brilho 11%, sem erros de saída no journal do usuário.
+- **D3cold:** `cardwire gpu 1 --power` = **D3cold** em `t=0,0 s`; o `lsof` do
+  daemon mostrou apenas o próprio `cardwired` (nenhum processo da sessão).
+- **Kernel:** 0 anomalias críticas, 0 Xid, 0 avisos, 11 linhas benignas
+  conhecidas.
+- **Limpeza/restauração:** toda PASS (arquivos de cardwire, drop-ins,
+  `cardwired` disabled/inactive, `nvidia-powerd` active, brilho 11%, sessão
+  intacta).
+
+O relatório desse run saiu `completed_with_failures` com **27 PASS / 2 FAIL**,
+mas os dois FAIL eram **bugs do verificador**, não do sistema:
+
+1. `boot.ordem_*` comparava `ActiveEnterTimestampMonotonic` do systemd (em
+   **microssegundos**) com o timestamp do journal (em **segundos**);
+2. `cardwire.acesso_negado` testava `/dev/dri/card1` fixo, mas neste boot
+   `card1` é a **iGPU** (a dGPU é `card0`; o teste agora usa `card`/`render`/
+   `nvidia_minor` vindos do `cardwire list`).
+
+Os dois verificadores foram corrigidos (e cobertos pelo `--self-test`, 13
+PASS); a evidência bruta do run acima confirma que o bloqueio e a ordem de boot
+estavam corretos.
+
+## Limitações e próximos passos
 
 - O teste **não deixa o Eco permanente**: para o produto, será necessário um
   instalador/opção que mantenha os drop-ins e o `cardwired` habilitado (e o
   `mode.json` em Integrated) ou uma política equivalente.
 - Após a restauração, o KWin que subiu em Integrated continua sem a dGPU até
-  logout/reboot; a configuração já está restaurada. O próximo passo é o teste
-  em bateria (troca AC↔bateria, política e suspensão).
+  logout/reboot; a configuração já está restaurada.
+- Próximo passo: teste em bateria (troca física AC↔bateria, política,
+  perfil Quiet/Integrated, suspensão e consumo).
 
 ## Saída esperada
 

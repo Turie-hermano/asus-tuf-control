@@ -241,6 +241,11 @@ def parse_float(s, default=0.0) -> float:
         return default
 
 
+def monotonic_seconds(raw) -> float:
+    """systemd expõe *TimestampMonotonic em microssegundos; o journal usa segundos."""
+    return parse_float(raw, 0.0) / 1_000_000.0
+
+
 def display_manager_unit() -> str:
     _, out, _ = run_cmd(["systemctl", "show", "display-manager.service", "-p", "Id", "--value"], timeout=15)
     unit = out.strip()
@@ -351,7 +356,8 @@ def parse_cardwire_list(text: str):
         pci = str(g.get("pci", ""))
         vendor = str(g.get("vendor", "")).lower()
         dtype = str(g.get("device_type", "")).lower()
-        if ("01:00.0" in pci or "nvidia" in vendor
+        if ("01:00.0" in pci or "nvidia" in vendor or g.get("nvidia") is True
+                or g.get("discrete") is True
                 or (dtype == "discrete" and g.get("default") is False)):
             dgpu = g
             break
@@ -1107,11 +1113,24 @@ class EcoBootTest:
         return {"reached": reached, "seconds": round(time.time() - t0, 1), "samples": samples,
                 "final": {"power_state": ps}}
 
-    def _nvidia_access_check(self) -> dict:
+    def _nvidia_access_check(self, dgpu: dict) -> dict:
+        dpaths = ["/dev/nvidiactl"]
+        minor = dgpu.get("nvidia_minor")
+        if isinstance(minor, int) or (isinstance(minor, str) and minor.isdigit()):
+            dpaths.append(f"/dev/nvidia{int(minor)}")
+        elif "nvidia0" not in dpaths:
+            dpaths.append("/dev/nvidia0")
+        card = dgpu.get("card")
+        render = dgpu.get("render")
+        if isinstance(card, int):
+            dpaths.append(f"/dev/dri/card{card}")
+        if isinstance(render, int):
+            dpaths.append(f"/dev/dri/renderD{render}")
         script = (
-            "import os,subprocess,json\n"
-            "res={}\n"
-            "for p in ['/dev/nvidiactl','/dev/nvidia0','/dev/dri/card1','/dev/dri/renderD129']:\n"
+            "import os,subprocess,json,sys\n"
+            "paths=json.loads(sys.argv[1])\n"
+            "res={'paths': paths}\n"
+            "for p in paths:\n"
             " try:\n"
             "  fd=os.open(p, os.O_RDONLY); os.close(fd); res[p]='open_ok'\n"
             " except OSError as e:\n"
@@ -1123,12 +1142,12 @@ class EcoBootTest:
             " res['nvidia_smi_rc']=-1; res['nvidia_smi_out']=str(e)\n"
             "print(json.dumps(res))\n"
         )
-        rc, out, err = self.user_run(["python3", "-c", script], timeout=25)
+        rc, out, err = self.user_run(["python3", "-c", script, json.dumps(dpaths)], timeout=25)
         try:
             j = json.loads(out.strip().splitlines()[-1])
         except Exception:
-            j = {"parse_error": True, "rc": rc, "stdout": out[-500:], "stderr": err[-500:]}
-        opened = [k for k in ("/dev/nvidiactl", "/dev/nvidia0", "/dev/dri/card1", "/dev/dri/renderD129") if j.get(k) == "open_ok"]
+            j = {"parse_error": True, "rc": rc, "stdout": out[-500:], "stderr": err[-500:], "paths": dpaths}
+        opened = [k for k in dpaths if j.get(k) == "open_ok"]
         smi_ok = j.get("nvidia_smi_rc") == 0
         j["opened"] = opened
         j["access_allowed"] = bool(opened) or smi_ok
@@ -1220,9 +1239,9 @@ class EcoBootTest:
         show_dm = systemd_show(dm_unit, ["ActiveState", "ExecMainStartTimestampMonotonic", "ActiveEnterTimestampMonotonic"])
         rc_j, j_cw, err_j = self.run(["journalctl", "-b", "0", "--no-pager", "-o", "short-monotonic",
                                       "-u", "cardwired.service"], timeout=30)
-        cw_active_ts = parse_float(show_cw.get("ActiveEnterTimestampMonotonic", "0"))
-        cw_main_ts = parse_float(show_cw.get("ExecMainStartTimestampMonotonic", "0"))
-        dm_start_ts = parse_float(show_dm.get("ExecMainStartTimestampMonotonic", "0"))
+        cw_active_ts = monotonic_seconds(show_cw.get("ActiveEnterTimestampMonotonic", "0"))
+        cw_main_ts = monotonic_seconds(show_cw.get("ExecMainStartTimestampMonotonic", "0"))
+        dm_start_ts = monotonic_seconds(show_dm.get("ExecMainStartTimestampMonotonic", "0"))
         kwin_lines = self._journal_for_pid(kpid) if kpid else []
         kwin_first_ts = next((parse_journal_ts(l) for l in kwin_lines if parse_journal_ts(l) is not None), None)
         early = order_ok(cw_active_ts, dm_start_ts, kwin_first_ts)
@@ -1237,9 +1256,11 @@ class EcoBootTest:
                     f"cardwired ActiveEnter={cw_active_ts:.3f}s < {dm_unit} start={dm_start_ts:.3f}s"
                     + (f" < KWin pid {kpid} 1ª linha={kwin_first_ts:.3f}s" if kwin_first_ts is not None else
                        f"; KWin pid={kpid} sem timestamp de journal"),
-                    {"cardwired_main_start_ts": cw_main_ts, "cardwired_active_enter_ts": cw_active_ts,
-                     "dm_unit": dm_unit, "dm_start_ts": dm_start_ts, "kwin_pid": kpid,
-                     "kwin_first_ts": kwin_first_ts, "show_dm": show_dm})
+                    {"cardwired_main_start_ts_s": cw_main_ts, "cardwired_active_enter_ts_s": cw_active_ts,
+                     "cardwired_active_enter_raw_us": show_cw.get("ActiveEnterTimestampMonotonic"),
+                     "dm_unit": dm_unit, "dm_start_ts_s": dm_start_ts,
+                     "dm_start_raw_us": show_dm.get("ExecMainStartTimestampMonotonic"),
+                     "kwin_pid": kpid, "kwin_first_ts_s": kwin_first_ts, "show_dm": show_dm})
         cw_j_lower = j_cw.lower()
         applied = "switched to integrated" in cw_j_lower
         fallback = ("failed to apply mode at startup" in cw_j_lower or "switching to hybrid" in cw_j_lower
@@ -1266,14 +1287,14 @@ class EcoBootTest:
                     {"configs": {k: cw[k] for k in cw if k.startswith("config_")}})
         blocked = dgpu.get("blocked") is True
         self.record("cardwire.dgpu_bloqueada", blocked and dgpu_id is not None,
-                    f"dGPU id={dgpu_id} pci={dgpu.get('pci')} blocked={dgpu.get('blocked')!r} tipo={dgpu.get('device_type')}",
+                    f"dGPU id={dgpu_id} pci={dgpu.get('pci')} blocked={dgpu.get('blocked')!r} "
+                    f"discrete={dgpu.get('discrete')!r} card={dgpu.get('card')} render={dgpu.get('render')}",
                     {"dgpu": dgpu, "gpus": cw_list["gpus"]})
 
-        acc = self._nvidia_access_check()
+        acc = self._nvidia_access_check(dgpu)
+        acc_bits = " ".join(f"{p}={acc.get(p)}" for p in acc.get("paths", []))
         self.record("cardwire.acesso_negado", acc.get("access_blocked") is True,
-                    f"processo do usuário: nvidia_smi_rc={acc.get('nvidia_smi_rc')} "
-                    f"/dev/nvidiactl={acc.get('/dev/nvidiactl')} /dev/nvidia0={acc.get('/dev/nvidia0')} "
-                    f"renderD129={acc.get('/dev/dri/renderD129')} abertos={acc.get('opened')}",
+                    f"processo do usuário: nvidia_smi_rc={acc.get('nvidia_smi_rc')} {acc_bits} abertos={acc.get('opened')}",
                     acc)
 
         # nvidia-powerd deve ter sido parado pelo Integrated (aguarda um pouco)
@@ -1651,6 +1672,15 @@ def run_self_test() -> int:
     check("classificação dmesg (Xid/UVM críticos; ACPI/EDID/SBIOS benignos)",
           len(crit) == 2 and len([b for b in benign if "SEN2" in b or "PlatformRequestHandler" in b or "DP-2" in b]) == 3, str((crit, benign)))
     check("parser timestamp journal curto", parse_journal_ts("[   56.081190] Batbook kwin_wayland[2203]: x") == 56.08119)
+    check("monotonic_seconds converte microssegundos do systemd",
+          abs(monotonic_seconds("5622659") - 5.622659) < 1e-9 and monotonic_seconds("") == 0.0
+          and order_ok(monotonic_seconds("5622659"), monotonic_seconds("5644022"), 15.470868))
+    gpus2, dgpu2, _ = parse_cardwire_list(json.dumps({
+        "0": {"id": 0, "name": "Intel", "pci": "0000:00:02.0", "card": 1, "render": 128, "default": True, "discrete": False, "vendor": "Intel", "blocked": False},
+        "1": {"id": 1, "name": "RTX", "pci": "0000:01:00.0", "card": 0, "render": 129, "default": False, "discrete": True, "vendor": "Nvidia", "nvidia": True, "blocked": True},
+    }))
+    check("parser cardwire list usa campos reais (discrete/nvidia/card/render)",
+          dgpu2 is not None and dgpu2["card"] == 0 and dgpu2["render"] == 129 and dgpu2["blocked"] is True)
 
     # snapshot/digest em diretório temporário
     import tempfile

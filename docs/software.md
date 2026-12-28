@@ -144,7 +144,9 @@ O teste `bin/asustuf-eco-boot` valida esse caminho de boot: cria drop-ins
 temporários de systemd para o `cardwired` iniciar antes do display manager
 (`Before=` no `cardwired`, `Wants=`/`After=` no display manager), persiste o
 modo `Integrated` em `mode.json`, reinicia, confere D3cold e a sessão no iGPU,
-e restaura snapshot/serviço/drop-ins ao final. Detalhes em
+e restaura snapshot/serviço/drop-ins ao final. No 1º run (2026-12-28) a dGPU
+atingiu D3cold já na primeira leitura após o login, com o `cardwired` ativo
+antes do `plasmalogin` e do KWin. Detalhes e resultado em
 [eco-boot.md](eco-boot.md).
 
 ## Áudio

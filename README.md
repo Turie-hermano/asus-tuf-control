@@ -143,7 +143,8 @@ Para validar o Eco real (cardwire Integrated **antes** do display manager/KWin
 Ele não tem as esperas de ~10 min do laboratório noturno, restaura todo o
 estado anterior ao final (inclusive em falha) e aceita `--with-suspend` para
 incluir um ciclo `rtcwake` de 30 s, `--abort` e `--status`. Relatórios em
-`/var/log/asustuf-lab/eco-boot-latest/report.md`. Detalhes em
+`/var/log/asustuf-lab/eco-boot-latest/report.md`. Detalhes e o resultado do 1º
+run (D3cold atingido já no boot, `cardwired` antes do display manager) em
 [docs/eco-boot.md](docs/eco-boot.md).
 
 ## Requisitos
