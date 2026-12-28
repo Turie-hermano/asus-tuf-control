@@ -10,8 +10,12 @@
 #   2. carrega o asustufmux com allow_switch=1 e os IDs EDID reais do painel;
 #   3. executa a sequência RM completa (INIT_MUX_DATA + RUN_PRE + SWITCH +
 #      RUN_POST) por padrão; "switch-only" usa apenas INIT + SWITCH;
-#   4. libera o connector no dono atual, troca o MUX, pede ao novo dono para
-#      detectar o painel e dispara udev "change" para o KWin reprovar;
+# 4. libera o connector no dono atual, troca o MUX, pede ao novo dono para
+#      detectar o painel (sem disparar udev enquanto desconectado) e só então
+#      dispara udev "change" uma única vez para o KWin reprovar (mitigação Xid 13);
+#   4b. registra em /run/asustuf-mux/live-switch.state que houve troca ao vivo
+#      neste boot: um segundo ciclo é recusado por padrão (Xid 13) e o hook de
+#      suspensão bloqueia suspender depois de MUX ao vivo (Xid 31/154);
 #   5. preserva o brilho por modo do MUX (dois níveis: igpu/dgpu, como no
 #      Windows): guarda o valor atual no modo de origem e aplica o último
 #      valor salvo do modo de destino (fallback: mantém o percentual atual);
@@ -39,6 +43,9 @@ Uso: sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-
 Variáveis:
   ASUSTUF_MUX_OPT_IN=1   confirmação explícita obrigatória para trocar o MUX
   ASUSTUF_MUX_LOG_DIR=... diretório de logs (padrão: /var/log/asus-tuf-mux)
+  ASUSTUF_MUX_ALLOW_MULTI=1  permite mais de uma troca ao vivo no mesmo boot
+                             (apenas laboratório/risco: Xid 13 em ciclos repetidos)
+  ASUSTUF_MUX_RUN_DIR=... diretório de estado (padrão: /run/asustuf-mux)
 
 O script roda o preflight read-only antes de qualquer alteração; se o preflight
 não retornar PASS, ele recusa. A troca é executada em segundo plano e grava log.
@@ -66,6 +73,56 @@ else
 fi
 LOGDIR="${ASUSTUF_MUX_LOG_DIR:-/var/log/asus-tuf-mux}"
 mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
+RUN_DIR="${ASUSTUF_MUX_RUN_DIR:-/run/asustuf-mux}"
+STATE_FILE="$RUN_DIR/live-switch.state"
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+
+# Estado persistente só durante o boot (/run é tmpfs): usado para bloquear um
+# segundo ciclo de MUX por boot (Xid 13 observado em ciclos repetidos) e pelo
+# hook de suspensão (Xid 31/154 ao suspender depois de MUX ao vivo).
+state_value() {
+    key=$1
+    [ -f "$STATE_FILE" ] || return 0
+    sed -n "s/^${key}=//p" "$STATE_FILE" 2>/dev/null | head -n 1
+}
+live_guard_blocked() {
+    [ -f "$STATE_FILE" ] || return 1
+    prev_boot=$(state_value boot_id)
+    prev_count=$(state_value count)
+    prev_target=$(state_value last_target)
+    [ "$prev_boot" = "$BOOT_ID" ] || return 1
+    case "${prev_count:-0}" in ''|*[!0-9]*) prev_count=1 ;; esac
+    [ "$prev_count" -ge 1 ] || return 1
+    if [ "${ASUSTUF_MUX_ALLOW_MULTI:-0}" = "1" ]; then
+        return 1
+    fi
+    LIVE_GUARD_REASON="já houve troca ao vivo do MUX neste boot (count=${prev_count}, último alvo=${prev_target:-?}, arquivo $STATE_FILE); Xid 13 foi observado em ciclos repetidos — reinicie para um novo ciclo ou use ASUSTUF_MUX_ALLOW_MULTI=1 (laboratório/risco)"
+    return 0
+}
+mark_live_switch_attempt() {
+    target=$1
+    preops=$2
+    prev_count=0
+    if [ -f "$STATE_FILE" ] && [ "$(state_value boot_id)" = "$BOOT_ID" ]; then
+        pc=$(state_value count)
+        case "$pc" in ''|*[!0-9]*) prev_count=0 ;; *) prev_count=$pc ;; esac
+    fi
+    new_count=$((prev_count + 1))
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    tmp="$STATE_FILE.tmp.$$"
+    if {
+        printf 'boot_id=%s\n' "$BOOT_ID"
+        printf 'count=%s\n' "$new_count"
+        printf 'last_target=%s\n' "$target"
+        printf 'last_preops=%s\n' "$preops"
+        printf 'last_iso=%s\n' "$(date -Is)"
+    } > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null; then
+        chmod 0644 "$STATE_FILE" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+}
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     usage
@@ -104,6 +161,12 @@ fi
 # Processo pai: mostra o preflight e só então destaca o trabalhador.
 # ---------------------------------------------------------------------------
 if [ "${CHILD:-0}" != "1" ]; then
+    if live_guard_blocked; then
+        echo "RECUSA: $LIVE_GUARD_REASON" >&2
+        echo "O painel não foi alterado. Reinicie para zerar o estado do boot" >&2
+        echo "(ou use ASUSTUF_MUX_ALLOW_MULTI=1 explicitamente para laboratório/risco)." >&2
+        exit 1
+    fi
     PF_LOG="$LOGDIR/preflight-$(date +%Y%m%d-%H%M%S).log"
     echo "asustuf-mux-switch: executando preflight somente leitura..."
     if ! sh "$BINDIR/asustuf-mux-preflight" > "$PF_LOG" 2>&1; then
@@ -131,6 +194,11 @@ log() {
     printf '%s\n' "$*" >> "$LOGF"
     sync
 }
+
+if live_guard_blocked; then
+    log "RECUSA: $LIVE_GUARD_REASON"
+    exit 1
+fi
 
 if [ "${PREFLIGHT_OK:-0}" != "1" ]; then
     log "=== preflight somente leitura (chamada pelo trabalhador) ==="
@@ -339,6 +407,11 @@ log "asustufmux carregado (allow_switch=1) com o painel ainda aceso"
 
 # ======================= JANELA ESCURA COMEÇA AQUI =========================
 DARK_STARTED=1
+if mark_live_switch_attempt "$TARGET" "$PREOPS"; then
+    log "estado do boot registrado em $STATE_FILE (count=$(state_value count)); um segundo ciclo neste boot será recusado por padrão e a suspensão ficará bloqueada até reiniciar"
+else
+    log "AVISO: não foi possível gravar $STATE_FILE (suspensão/segundo ciclo não serão bloqueados por estado persistente)"
+fi
 T0=$(date +%s.%N)
 
 # --- 2. dono atual libera o painel -----------------------------------------
@@ -360,18 +433,28 @@ else
     log "etapa 3: comando '$CMD' aceito pela escrita; aguardando detecção"
 fi
 
-# --- 4. novo dono detecta o painel; udev avisa o KWin ----------------------
+# --- 4. novo dono detecta o painel; udev avisa o KWin UMA VEZ ao conectar --
+# Mitigação Xid 13: antes o udev era disparado a cada tentativa, inclusive com
+# o connector ainda desconectado (probe 1), fazendo o KWin reprovar cedo e
+# recriar o contexto GL na janela de pós-RM. Agora só forçamos 'detect' até o
+# connector ficar connected e disparamos udev 'change' único após conectar.
 i=0
-while [ "$i" -lt 10 ]; do
+while [ "$i" -lt 12 ]; do
     printf 'detect\n' > "$TO_CONN/status" 2>/dev/null || true
-    udevadm trigger --action=change "$TO_CARD" 2>/dev/null || true
-    udevadm settle --timeout=2 2>/dev/null || true
+    sleep 0.15
     [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ] && break
     i=$((i + 1))
-    if [ "$i" -le 3 ]; then sleep 0.3; else sleep 1.5; fi
+    if [ "$i" -le 3 ]; then sleep 0.15; else sleep 0.8; fi
     [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ] && break
     log "probe $i: $(basename "$TO_CONN")=$(cat "$TO_CONN/status" 2>/dev/null || echo '?')"
 done
+if [ "$(cat "$TO_CONN/status" 2>/dev/null || true)" = connected ]; then
+    log "udev: $(basename "$TO_CONN") conectado; disparando udev change único em $(basename "$TO_CARD")"
+    udevadm trigger --action=change "$TO_CARD" 2>/dev/null || true
+    udevadm settle --timeout=3 2>/dev/null || true
+else
+    log "udev: $(basename "$TO_CONN") NÃO conectou após os probes; nenhum udev change de saída foi disparado"
+fi
 
 T1=$(date +%s.%N)
 # ======================== JANELA ESCURA TERMINA AQUI ========================

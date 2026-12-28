@@ -21,10 +21,13 @@ vivo/fallback WMI, a unidade systemd opt-in e a documentação do driver.
 - Troca ao vivo `iGPU → dGPU → iGPU` validada em 2026-12-27 (sessão preservada,
   janelas escuras ~1,4–1,6 s, brilho preservado); 3 ciclos completos no
   laboratório noturno com saída KWin/NVIDIA validada.
-- Ainda em aberto: `Xid 13` no KWin em hotplug (não fatal), `Xid 31/154` ao
-  suspender após ciclos de MUX (suspensão no MUX dGPU desativada por padrão),
+- Ainda em aberto (ver [docs/verificacao-futura.md](docs/verificacao-futura.md)):
+  `Xid 13` no KWin em hotplug (mitigação de udev único após `connected`
+  implementada, **não validada em hardware**), `Xid 31/154` ao suspender após
+  ciclos de MUX (agora bloqueado pelo guard de suspensão + limite padrão de 1
+  ciclo por boot via `/run/asustuf-mux/live-switch.state`),
   `Atomic commit failed: EACCESS` transitório na entrada da suspensão com
-  cardwire Integrated e validação do fallback WMI.
+  cardwire Integrated (lado software) e validação do fallback WMI.
 - Um erro de MUX pode deixar a tela apagada até reiniciar. Leia
   [docs/recuperacao.md](docs/recuperacao.md) antes de testar.
 - O caminho de troca ao vivo exige opt-in explícito (`ASUSTUF_MUX_OPT_IN=1`) e
@@ -96,12 +99,20 @@ sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch igpu
 sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu switch-only
 ```
 
-O script roda o preflight, carrega o módulo com `allow_switch=1`, executa a
-sequência RM completa (ou INIT+SWITCH no `switch-only`), libera o connector de
-origem, força detecção no destino, dispara udev e valida o connector com
+O script roda o preflight, recusa um segundo ciclo no mesmo boot por padrão
+(`/run/asustuf-mux/live-switch.state`; `ASUSTUF_MUX_ALLOW_MULTI=1` só para
+laboratório), carrega o módulo com `allow_switch=1`, executa a sequência RM
+completa (ou INIT+SWITCH no `switch-only`), libera o connector de origem, força
+detecção no destino **sem disparar udev enquanto desconectado**, dispara udev
+`change` único após `connected` (mitigação `Xid 13`) e valida o connector com
 reversão pelo RM em falha. O brilho é preservado **por modo do MUX** (dois
 níveis `igpu`/`dgpu`, como no Windows) usando `asustuf-brightness` do repo de
 software/`PATH`; o log registra o bruto do EC antes de reaplicar.
+
+O hook `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard` (script
+`bin/asustuf-mux-suspend-guard`) recusa suspender quando há MUX ao vivo neste
+boot ou o painel está no MUX dGPU (mitigação `Xid 31/154`), registrando em
+`/var/log/asus-tuf-mux/suspend-guard.log`.
 
 Logs: `/var/log/asus-tuf-mux/switch-*.log` e `preflight-*.log` (ou
 `ASUSTUF_MUX_LOG_DIR`).
@@ -131,11 +142,13 @@ sudo systemctl start asustuf-mux-switch@dgpu.service
 ## Estrutura
 
 - `kernel/`: `asustufmux.c`, `Makefile`, `gen-symvers.sh`, `dkms.conf`.
-- `bin/asustuf-mux-*`: preflight, status, troca ao vivo e fallback WMI.
-- `systemd/asustuf-mux-switch@.service`: troca opt-in via systemd.
+- `bin/asustuf-mux-*`: preflight, status, troca ao vivo, fallback WMI e guard
+  de suspensão.
+- `systemd/asustuf-mux-switch@.service`: troca opt-in via systemd;
+  `systemd/asustuf-mux-suspend-guard`: hook systemd-sleep (Xid 31/154).
 - `packaging/`: `PKGBUILD` do driver (DKMS), `asus-tuf-control.install`, README.
 - `docs/`: `arquitetura.md`, `validacao.md`, `recuperacao.md`,
-  `indice-evidencias.md`.
+  `indice-evidencias.md`, `verificacao-futura.md`.
 - `data/linux/`: logs de validação do driver no Linux.
 - `reference/`: predator-mux (MIT) e headers do open-gpu-kernel-modules (MIT).
 - Software, UI, GameVisual, testes e laboratório: **asus-tuf-armoury**.

@@ -79,6 +79,11 @@ Detalhes no log `/var/log/asus-tuf-mux/switch-*.log`, incluindo saída do
 - Verifique o log (`OK: painel em ...`, `SESSÃO PRESERVADA` se o PID do KWin
   ficou igual).
 - Confira `card0-eDP-2`/`card1-eDP-1` em `/sys/class/drm` e o brilho.
+- **Não suspenda depois de uma troca ao vivo no mesmo boot** (Xid 31/154). O
+  estado `/run/asustuf-mux/live-switch.state` é gravado no início da troca; o
+  hook `asustuf-mux-suspend-guard` recusa a suspensão até reiniciar. Um segundo
+  ciclo no mesmo boot também é recusado por padrão (Xid 13);
+  `ASUSTUF_MUX_ALLOW_MULTI=1` é só para laboratório/risco.
 - Para voltar ao estado Hybrid sem risco de handoff, use o fallback WMI e
   reinicie:
   ```bash

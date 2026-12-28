@@ -49,9 +49,15 @@ package() {
          "$dkmsdir/dkms.conf"
 
   install -m644 systemd/asustuf-mux-switch@.service "$pkgdir/usr/lib/systemd/system/"
+  # Hook do systemd-sleep: bloqueia suspensão com MUX dGPU ou após MUX ao vivo
+  # no mesmo boot (NVRM Xid 31/154). Wrapper chama o guard em libdir/bin.
+  install -d "$pkgdir/usr/lib/systemd/system-sleep"
+  install -m755 systemd/asustuf-mux-suspend-guard \
+    "$pkgdir/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard"
+  install -m755 bin/asustuf-mux-suspend-guard "$libdir/bin/"
   install -m644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -m644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  for d in arquitetura recuperacao validacao; do
+  for d in arquitetura recuperacao validacao verificacao-futura; do
     [ -f "docs/$d.md" ] && install -m644 "docs/$d.md" "$pkgdir/usr/share/doc/$pkgname/$d.md"
   done
 
@@ -60,7 +66,8 @@ package() {
       "asustuf-mux-preflight:bin/asustuf-mux-preflight" \
       "asustuf-mux-status:bin/asustuf-mux-status" \
       "asustuf-mux-switch:bin/asustuf-mux-switch" \
-      "asustuf-mux-reboot-wmi:bin/asustuf-mux-reboot-wmi"; do
+      "asustuf-mux-reboot-wmi:bin/asustuf-mux-reboot-wmi" \
+      "asustuf-mux-suspend-guard:bin/asustuf-mux-suspend-guard"; do
     name="${entry%%:*}"
     target="${entry#*:}"
     printf '#!/bin/sh\nexec /usr/local/lib/asustuf-control/%s "$@"\n' "$target" \

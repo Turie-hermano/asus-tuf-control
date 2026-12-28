@@ -1,0 +1,62 @@
+#!/bin/sh
+# asustuf-mux-suspend-guard - hook de suspensão (systemd-sleep) para o driver
+# asustufmux. É instalado em /usr/lib/systemd/system-sleep/ pelo pacote
+# asus-tuf-control (ou copiado manualmente como 10-asustuf-mux-guard).
+#
+# Motivo: neste ASUS TUF FX507VV (RTX 4060 open 620.85.02) foi observado
+#   - suspender com o painel no MUX dGPU; e
+#   - suspender depois de qualquer troca ao vivo do MUX no mesmo boot
+#   => NVRM Xid 31 + Xid 154 (recuperação = OS Reboot) e depois UVM fatal 0x60.
+#
+# O hook 'pre' recusa (exit 1) a suspensão quando:
+#   1. existe /run/asustuf-mux/live-switch.state (gravado por
+#      asustuf-mux-switch antes de tocar no RM; /run é limpo no reboot); ou
+#   2. o painel interno está conectado na dGPU (vendor PCI 0x10de).
+#
+# Não há override por variável de ambiente no systemd-sleep; para suspender
+# depois de um MUX ao vivo, reinicie. 'post' apenas registra e sai 0.
+set -u
+
+MODE=${1:-pre}
+LOGDIR="${ASUSTUF_MUX_LOG_DIR:-/var/log/asus-tuf-mux}"
+mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
+LOG="$LOGDIR/suspend-guard.log"
+STATE_FILE="${ASUSTUF_MUX_STATE_FILE:-/run/asustuf-mux/live-switch.state}"
+
+log() {
+    printf '%s [%s] %s\n' "$(date -Is)" "$MODE" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+if [ "$MODE" = "post" ]; then
+    log "pós-suspensão (hook post); nada a fazer"
+    exit 0
+fi
+
+reason=""
+if [ -f "$STATE_FILE" ]; then
+    state_summary=$(tr '\n' ' ' < "$STATE_FILE" 2>/dev/null | sed 's/[[:space:]]\+/ /g')
+    reason="houve troca ao vivo do MUX neste boot (${state_summary:-estado presente em $STATE_FILE}); Xid 31/154 já foi observado ao suspender após MUX"
+fi
+
+if [ -z "$reason" ]; then
+    for conn in /sys/class/drm/card*-eDP-*/status; do
+        [ -e "$conn" ] || continue
+        [ "$(cat "$conn" 2>/dev/null || true)" = "connected" ] || continue
+        card_dir=${conn%/eDP-*}
+        vendor=$(cat "$card_dir/device/vendor" 2>/dev/null || true)
+        if [ "$vendor" = "0x10de" ]; then
+            reason="painel interno conectado na dGPU (${conn}); não suspender com o MUX dGPU"
+            break
+        fi
+    done
+fi
+
+if [ -n "$reason" ]; then
+    log "SUSPENSÃO BLOQUEADA: $reason"
+    echo "asustuf-mux-suspend-guard: suspensão bloqueada: $reason" >&2
+    echo "asustuf-mux-suspend-guard: reinicie o sistema para limpar o estado do boot e voltar a suspender." >&2
+    exit 1
+fi
+
+log "suspensão permitida (sem MUX ao vivo neste boot e painel na iGPU)"
+exit 0

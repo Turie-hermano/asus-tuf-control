@@ -1,0 +1,13 @@
+#!/bin/sh
+# Hook systemd-sleep instalado em /usr/lib/systemd/system-sleep/ (pacote
+# asus-tuf-control). Bloqueia suspensão com MUX dGPU ou após MUX ao vivo no
+# mesmo boot (NVRM Xid 31/154). Ver bin/asustuf-mux-suspend-guard.
+for d in /usr/local/lib/asustuf-control/bin /usr/local/lib/asustuf/bin \
+         /usr/lib/asus-tuf-mux/bin /usr/local/lib/asus-tuf-mux/bin \
+         /opt/asus-tuf-mux/bin; do
+    if [ -x "$d/asustuf-mux-suspend-guard" ]; then
+        exec "$d/asustuf-mux-suspend-guard" "$@"
+    fi
+done
+echo "asustuf-mux-suspend-guard: binário do guard não encontrado; permitindo suspensão" >&2
+exit 0

@@ -73,6 +73,10 @@ MUX; carrega o módulo somente sem `allow_switch`.
 - Uso: `sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]`.
 - Exige alvo explícito e a variável `ASUSTUF_MUX_OPT_IN=1`.
 - No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
+- **Limite de 1 ciclo por boot:** ao iniciar a janela escura grava
+  `/run/asustuf-mux/live-switch.state` (`boot_id`, `count`, alvo); um segundo
+  ciclo no mesmo boot é recusado por padrão (Xid 13 observado em ciclos
+  repetidos). `ASUSTUF_MUX_ALLOW_MULTI=1` libera apenas para laboratório/risco.
 - Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
   os IDs de referência NvDDS.
 - `bin/asustuf-mux-switch` guarda o brilho atual no modo de origem (`igpu` ou
@@ -82,12 +86,24 @@ MUX; carrega o módulo somente sem `allow_switch`.
   diagnosticar se o firmware já restaura o estado de cada modo. Estado em
   `/var/lib/asustuf-mux/brightness.json`.
 - Carrega o módulo com `allow_switch=1` e os IDs do painel; libera o connector
-  de origem, aciona o RM, pede detecção no destino e dispara udev `change`.
+  de origem, aciona o RM e pede detecção no destino. **Mitigação Xid 13:** o
+  udev `change` do destino só é disparado **uma vez após o connector ficar
+  `connected`** (antes era disparado a cada tentativa, inclusive desconectado).
 - Verifica se o connector de destino conectou; em falha tenta reversão pelo RM
   (sequência completa) e, se o painel continuar apagado, registra instruções de
   TTY/reboot em vez de tentar ACPI/EC bruto ou reiniciar o compositor de forma
   especulativa.
 - Logs em `/var/log/asus-tuf-mux/`.
+
+### `bin/asustuf-mux-suspend-guard` + hook systemd-sleep
+
+- Instalado em `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard`
+  (wrapper que chama o script em `bin/`).
+- No `pre`, recusa a suspensão (`exit 1`) se `/run/asustuf-mux/live-switch.state`
+  existe (qualquer MUX ao vivo neste boot) ou se o painel está conectado na
+  dGPU (`vendor 0x10de`), evitando `NVRM Xid 31/154` e UVM fatal observados ao
+  suspender após MUX. `/run` é limpo no reboot; `post` apenas registra.
+- Log em `/var/log/asus-tuf-mux/suspend-guard.log`.
 
 ### `bin/asustuf-mux-reboot-wmi`
 
