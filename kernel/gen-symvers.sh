@@ -51,6 +51,9 @@ if KO=$(find_module); then
         else
             echo "gen-symvers: $KO não exporta __crc_$SYM; kernel sem MODVERSIONS, CRC 0 é o correto" >&2
         fi
+    else
+        rm -f "$TMP/$MOD.ko"
+        echo "gen-symvers: AVISO - falha ao descompactar $KO (zstd/xz/gzip ausente?); usando CRC 0" >&2
     fi
     # Recusa adivinhar se o módulo existe mas não exporta o que precisamos.
     if ! nm -- "$TMP/$MOD.ko" 2>/dev/null | grep -q "__ksymtab_$SYM"; then

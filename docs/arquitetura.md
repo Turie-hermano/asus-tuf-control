@@ -106,8 +106,35 @@ não provocar erro `EIO` de escrita no-op.
 ### `systemd/asustuf-mux-switch@.service`
 
 Unidade oneshot opt-in, aceita apenas `igpu|dgpu`, procura o script em
-`/usr/lib`, `/usr/local/lib` ou `/opt`, usa `CHILD=1` para execução inline (sem
-detach) e define `TimeoutStartSec=300`. Não é habilitada no boot.
+`/usr/lib/asus-tuf-mux/bin`, `/usr/local/lib/asus-tuf-mux/bin`,
+`/usr/local/lib/asustuf/bin` (layout do pacote) ou `/opt/asus-tuf-mux/bin`,
+usa `CHILD=1` para execução inline (sem detach) e define
+`TimeoutStartSec=300`. Não é habilitada no boot. O serviço de sessão
+`systemd/asustufd.service` (instalado em `/usr/lib/systemd/user/`) executa o
+daemon com `--root /usr/local/lib/asustuf`.
+
+### Empacotamento Arch/CachyOS (`packaging/`)
+
+- `packaging/PKGBUILD` compila com `bin/asustuf-build-all` e instala a árvore
+  de runtime em `/usr/local/lib/asustuf/`, o desktop file em
+  `/usr/share/applications/`, a unidade de sistema em
+  `/usr/lib/systemd/system/` e a unidade de usuário em
+  `/usr/lib/systemd/user/`.
+- O módulo vai por **DKMS**: as fontes (`asustufmux.c`, `Makefile`,
+  `dkms.conf`, `gen-symvers.sh`) ficam em `/usr/src/asustufmux-0.1.0/`, sem
+  `.ko`/`.o`/`nvidia.symvers`; `packaging/asus-tuf-control.install` registra,
+  compila e instala com `dkms add/build/install` para cada kernel (usando
+  `${1%-*}` porque o pacman passa `pkgver-pkgrel`). `dkms.conf` usa
+  `PACKAGE_NAME="asustufmux"` e `AUTOINSTALL="no"`, então nada carrega o
+  módulo sem pedido explícito. O `Makefile` regenera `nvidia.symvers` a cada
+  build a partir do `nvidia.ko` do kernel alvo.
+- Em `/usr/local/bin/` os scripts Python viram symlinks (resolvem
+  `__file__`); os scripts shell que calculam a raiz por `$0` viram wrappers
+  `exec /usr/local/lib/asustuf/<script> "$@"`, para não apontar a raiz para
+  `/usr/local`. Os comandos `asustuf-mux-*` preferem um `.ko` no checkout e
+  caem para `modprobe asustufmux` (caminho usado no pacote DKMS).
+- `packaging/README.md` documenta o layout, as dependências e o que ainda não
+  foi testado (em particular, `makepkg` não foi executado nesta máquina).
 
 ## Decisões de segurança
 

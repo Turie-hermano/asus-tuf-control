@@ -177,6 +177,19 @@ consumo por 2 min (padrão; `--minutes`), suspensão RTC de 30 s (padrão;
 `/var/log/asustuf-lab/battery-test-latest/report.md`; detalhes em
 [docs/battery-test.md](docs/battery-test.md).
 
+### Teste final consolidado
+
+```bash
+./bin/asustuf-final-test              # padrão = --static (self-tests, sh -n, py_compile, binários, helper)
+./bin/asustuf-final-test --status     # lê os últimos relatórios (eco, bateria, laboratório) e alerta falhas antigas
+./bin/asustuf-final-test --plan       # roteiro manual das etapas de hardware (A–D)
+./bin/asustuf-final-test --all        # --static + --status + --plan
+```
+
+O harness não pede root, não reinicia e não toca no hardware; o roteiro cobre
+Eco+Bateria, MUX/GameVisual/brilho por modo e encerramento/limpeza. Detalhes em
+[docs/final-test.md](docs/final-test.md).
+
 ## Requisitos
 
 - ASUS TUF FX507VV (ou outra máquina ASUS com o mesmo NvDDS/MUX; adaptar/validar);
@@ -292,6 +305,7 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `bin/asustuf-build-*`, `bin/asustuf-control`: build local e launcher da UI/daemon.
 - `bin/asustuf-night-run`, `bin/asustuf-night-lab`: laboratório noturno e entrada única.
 - `bin/asustuf-brightness`: brilho por modo do MUX (dois níveis iGPU/dGPU; usado pelo `asustuf-mux-switch`, helper e daemon).
+- `bin/asustuf-final-test`: harness do teste final (`--static`, `--status`, `--plan`, `--all`; sem root).
 - `bin/asustuf-eco-boot`: teste rápido de Eco no boot (cardwire Integrated antes do display manager; D3cold/sessão/restauração).
 - `bin/asustuf-battery-test`: teste real na bateria (Eco no boot + política Optimized + consumo + suspensão + restauração do perfil).
 - `tools/`: `drm-lut.c` (leitura do GAMMA_LUT), `mk-icc.c` (ICC sRGB + vcgt),
@@ -301,10 +315,11 @@ A unidade aceita apenas `igpu` ou `dgpu`, roda o preflight internamente e usa
 - `daemon/`: `asustufd` (D-Bus de sessão) e `asustuf-helper` (root), em Rust.
 - `ui/`: UI `TUF Control` em Qt6/QML + Kirigami (código próprio).
 - `systemd/`, `packaging/`: unidade de usuário e esqueleto de pacote Arch/CachyOS.
-- `docs/`: arquitetura do MUX, validação, recuperação, software, laboratório noturno
-  e testes de boot/bateria ([software.md](docs/software.md),
-  [laboratorio-noturno.md](docs/laboratorio-noturno.md), [eco-boot.md](docs/eco-boot.md),
-  [battery-test.md](docs/battery-test.md)).
+- `docs/`: arquitetura do MUX, validação, recuperação, software, laboratório noturno,
+  brilho por modo, testes de boot/bateria e teste final
+  ([software.md](docs/software.md), [laboratorio-noturno.md](docs/laboratorio-noturno.md),
+  [eco-boot.md](docs/eco-boot.md), [battery-test.md](docs/battery-test.md),
+  [brilho-por-modo.md](docs/brilho-por-modo.md), [final-test.md](docs/final-test.md)).
 - `data/linux/`: logs de validação no Linux (versionados). Ver
   [data/README.md](data/README.md); a coleta bruta Windows/ACPI/registro fica
   local e fora do git por privacidade, tamanho e licenciamento.

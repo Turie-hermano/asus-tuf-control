@@ -106,6 +106,9 @@ module_param(allow_switch, uint, 0444);
 
 MODULE_PARM_DESC(manfid, "panel EDID manufacturer id (required for mutating commands)");
 MODULE_PARM_DESC(productid, "panel EDID product id (required for mutating commands)");
+MODULE_PARM_DESC(tconid, "panel TCON id passed to INIT_MUX_DATA (default 0)");
+MODULE_PARM_DESC(usequery, "1 = call QUERY_DISPLAY_IDS_WITH_MUX before selecting the panel (default 1)");
+MODULE_PARM_DESC(brightness, "iGpuBrightness for RUN_PRE_MUX_OPS, clamped to 0..100 (default 0)");
 MODULE_PARM_DESC(acpiid, "ACPI id of the internal panel (0 = derive from the GPU ACPI namespace)");
 MODULE_PARM_DESC(force, "load on an ABI-mismatched driver for READ-ONLY diagnostics only");
 MODULE_PARM_DESC(allow_switch, "1 = permit mutating mux commands (default 0 = status only)");
@@ -472,6 +475,8 @@ static const char *mutation_block_reason(void)
 		return "DMI vendor is not ASUS";
 	if (!manfid || manfid > 0xffff || !productid || productid > 0xffff)
 		return "panel EDID manufacturer/product ids not supplied or out of range";
+	if (tconid > 0xffff)
+		return "tconid out of range";
 	if (!nvds_ok)
 		return "NvDDS MXDS/MXDM were not verified in the dGPU ACPI namespace";
 	return NULL;
@@ -762,8 +767,9 @@ static NvV32 do_init(NvU32 id)
 
 	/* Refuse rather than send ids that are not this panel's: a failed
 	 * INIT_MUX_DATA wedges GSP's mux state until reboot. */
-	if (!manfid || manfid > 0xffff || !productid || productid > 0xffff) {
-		pr_err(PFX "panel EDID ids missing or out of range; INIT_MUX_DATA refused\n");
+	if (!manfid || manfid > 0xffff || !productid || productid > 0xffff ||
+	    tconid > 0xffff) {
+		pr_err(PFX "panel EDID/TCON ids missing or out of range; INIT_MUX_DATA refused\n");
 		return -1;
 	}
 	do_acpi_map(id);

@@ -17,15 +17,13 @@ SYMVERS := $(MDIR)/nvidia.symvers
 
 LLVM_FLAG := $(shell grep -qs '^CONFIG_CC_IS_CLANG=y' $(KDIR)/.config && echo LLVM=1)
 
-all: $(SYMVERS)
+all: symvers
 	$(MAKE) -C $(KDIR) M=$(MDIR) $(LLVM_FLAG) \
 		KBUILD_EXTRA_SYMBOLS=$(SYMVERS) modules
 
-# Regerado sempre que o script for mais novo, para um upgrade de driver não
-# deixar um CRC antigo para trás.
-$(SYMVERS): $(MDIR)/gen-symvers.sh
-	sh $(MDIR)/gen-symvers.sh $(SYMVERS) $(KVER)
-
+# Regerado a cada build: um upgrade do nvidia.ko não muda o mtime de
+# gen-symvers.sh, então uma dependência por arquivo deixaria um CRC antigo
+# para trás no mesmo checkout/DKMS build.
 symvers:
 	sh $(MDIR)/gen-symvers.sh $(SYMVERS) $(KVER)
 

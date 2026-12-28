@@ -1,16 +1,18 @@
 [Unit]
 Description=Move o painel interno para a GPU %i (asustuf-mux experimental, opt-in)
-Documentation=file:///usr/share/doc/asus-tuf-mux/README.md
-# Instalação de pacote em /usr/lib, manual em /usr/local/lib ou em /opt.
+Documentation=file:///usr/share/doc/asus-tuf-control/README.md file:///usr/local/lib/asustuf/docs/arquitetura.md
+# Instalação de pacote em /usr/lib ou /usr/local/lib/asustuf, manual em
+# /usr/local/lib/asus-tuf-mux ou em /opt.
 ConditionPathExists=|/usr/lib/asus-tuf-mux/bin/asustuf-mux-switch
 ConditionPathExists=|/usr/local/lib/asus-tuf-mux/bin/asustuf-mux-switch
+ConditionPathExists=|/usr/local/lib/asustuf/bin/asustuf-mux-switch
 ConditionPathExists=|/opt/asus-tuf-mux/bin/asustuf-mux-switch
 
 [Service]
 Type=oneshot
 # O helper carrega um módulo de kernel (CAP_SYS_MODULE) e acessa o RM da
 # NVIDIA em privilégio de kernel. Por isso a parte privilegiada fica neste
-# unit explícito, que só aceita os instâncias igpu ou dgpu. O opt-in
+# unit explícito, que só aceita as instâncias igpu ou dgpu. O opt-in
 # ASUSTUF_MUX_OPT_IN=1 é deliberado; o script ainda roda o preflight read-only
 # e recusa se qualquer gate falhar.
 #
@@ -19,8 +21,8 @@ Type=oneshot
 # da troca, com o painel sem dono.
 ExecStart=/bin/sh -c '\
 case "$1" in igpu|dgpu) ;; *) echo "target must be igpu or dgpu" >&2; exit 2 ;; esac; \
-for d in /usr/lib /usr/local/lib /opt; do \
-    [ -x "$d/asus-tuf-mux/bin/asustuf-mux-switch" ] && self="$d/asus-tuf-mux/bin/asustuf-mux-switch" && break; \
+for d in /usr/lib/asus-tuf-mux /usr/local/lib/asus-tuf-mux /usr/local/lib/asustuf /opt/asus-tuf-mux; do \
+    [ -x "$d/bin/asustuf-mux-switch" ] && self="$d/bin/asustuf-mux-switch" && break; \
 done; \
 [ -n "$self" ] || { echo "asustuf-mux-switch is not installed" >&2; exit 3; }; \
 mkdir -p /var/log/asus-tuf-mux; \

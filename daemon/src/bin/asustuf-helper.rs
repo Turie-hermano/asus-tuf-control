@@ -391,7 +391,11 @@ fn selftest(root: &Path) -> Value {
     let model = read_trim("/sys/class/dmi/id/product_name").unwrap_or_default();
     checks.insert("model_fx507vv".into(), json!(model.contains("FX507VV")));
     checks.insert("module_abi_ok".into(), json!(driver.is_some() && driver == abi));
-    checks.insert("kernel_module_built".into(), json!(root.join("kernel/asustufmux.ko").is_file()));
+    let local_ko = root.join("kernel/asustufmux.ko").is_file();
+    // No layout DKMS (pacote) o .ko não fica na árvore do projeto; aceita
+    // também o módulo instalado no kernel atual via modinfo.
+    let modinfo_ok = cmd_output("modinfo", &["asustufmux"]).0 == 0;
+    checks.insert("kernel_module_built".into(), json!(local_ko || modinfo_ok));
     checks.insert("scripts".into(), json!(["asustuf-mux-preflight", "asustuf-mux-switch", "asustuf-mux-status", "asustuf-gamevisual", "asustuf-build-tools"].iter().all(|s| root.join("bin").join(s).is_file())));
     checks.insert("tools_built".into(), json!(root.join("build/drm-lut").is_file() && root.join("build/mk-icc").is_file()));
     let idx = gamevisual_modes(root);

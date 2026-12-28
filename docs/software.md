@@ -173,8 +173,12 @@ Atualizações (CachyOS/Arch/AUR/Flatpak; BIOS/EC somente manual).
 MVP atual: leitura de perfis/limites/ventoinhas e edição de curvas de ventoinha
 ou escrita de PL1/PL2/temp target ainda não estão expostas na UI (leitura
 completa e comandos documentados); a escrita segura entrará no helper depois da
-validação noturna. O resto do escopo (GPU/MUX, GameVisual, áudio, bateria,
-política, wake, atualizações) está funcional.
+validação noturna. Na página Bateria, o card **Brilho por modo do MUX** mostra
+o brilho atual do EC e os dois valores salvos (`igpu`/`dgpu`), com botões ±5%
+e "Salvar atual" via `asustuf-helper brightness ...` (estado em
+`/var/lib/asustuf-mux/brightness.json`, restaurado por modo no MUX switch).
+O resto do escopo (GPU/MUX, GameVisual, áudio, bateria, política, wake,
+atualizações) está funcional.
 
 ## Atualizações e empacotamento
 

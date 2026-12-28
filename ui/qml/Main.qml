@@ -44,6 +44,7 @@ Kirigami.ApplicationWindow {
     readonly property var power: status.power || ({})
     readonly property var attrs: status.asus_attrs || ({})
     readonly property var cardwire: status.cardwire || ({})
+    readonly property var brightness: status.brightness || ({})
     readonly property var gamevisual: status.gamevisual || ({})
     readonly property var audio: status.audio || ({})
     readonly property var services: status.services || ({})
@@ -108,6 +109,28 @@ Kirigami.ApplicationWindow {
     function touchpadText() {
         var a = root.wake.touchpad_sources || [];
         return a.join(", ");
+    }
+    // brilho por modo do MUX (dois níveis: igpu/dgpu, como no Windows)
+    function bMode() { return root.muxState === "dgpu" ? "dgpu" : "igpu"; }
+    function bCurrent() {
+        var v = g(root.brightness, "current_pct", null);
+        return (v === null || v === undefined) ? null : Number(v);
+    }
+    function bSaved(mode) {
+        var modes = g(root.brightness, "modes", {});
+        var e = g(modes, mode, {});
+        var p = g(e, "pct", null);
+        return (p === null || p === undefined) ? null : Number(p);
+    }
+    function brightnessStep(delta) {
+        var cur = bCurrent();
+        if (cur === null) cur = bSaved(bMode());
+        if (cur === null) cur = 50;
+        var nxt = Math.max(1, Math.min(100, Math.round(cur + delta)));
+        root.runHelper("Brilho " + bMode() + " → " + nxt + "%", ["brightness", "set", bMode(), String(nxt), "--apply"]);
+    }
+    function brightnessSaveCurrent() {
+        root.runHelper("Salvar brilho atual em " + bMode(), ["brightness", "record", bMode()]);
     }
 
     function allFans() {
@@ -905,6 +928,41 @@ Kirigami.ApplicationWindow {
                                     AppButton { text: "Abrir GPU e MUX"; variant: "ghost"; onClicked: root.currentPage = 1 }
                                 }
                                 Text { text: "A transição AC↔bateria ao vivo não pode ser automatizada sem desligar o carregador; o laboratório noturno testa os dois ramos (integrated/hybrid) e a política em modo simulado. Faça o teste real desconectando o carregador com o notebook acordado."; color: "#7f90a3"; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true; lineHeight: 1.25 }
+                            }
+                        }
+
+                        Card {
+                            Layout.fillWidth: true
+                            title: "Brilho por modo do MUX (iGPU / dGPU)"
+                            subtitle: "Como no Windows: cada modo guarda o seu último nível; o MUX restaura o valor salvo do modo de destino"
+                            icon: "preferences-desktop-display"
+                            accent: "#58a6ff"
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 16
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    MetricRow { Layout.fillWidth: true; label: "Modo atual do painel"; value: root.muxLabel() + " (" + root.bMode() + ")" }
+                                    MetricRow { Layout.fillWidth: true; label: "Brilho atual (EC)"; value: (root.bCurrent() !== null ? root.bCurrent() : "—") + "%"; fraction: (root.bCurrent() || 0) / 100; tone: root.cAccent }
+                                    MetricRow { Layout.fillWidth: true; label: "Salvo no modo iGPU"; value: (root.bSaved("igpu") !== null ? root.bSaved("igpu") : "—") + "%" }
+                                    MetricRow { Layout.fillWidth: true; label: "Salvo no modo dGPU"; value: (root.bSaved("dgpu") !== null ? root.bSaved("dgpu") : "—") + "%" }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        AppButton { text: "−5%"; variant: "ghost"; enabled: !root.busy && root.bCurrent() !== null; onClicked: root.brightnessStep(-5) }
+                                        AppButton { text: "+5%"; variant: "ghost"; enabled: !root.busy && root.bCurrent() !== null; onClicked: root.brightnessStep(5) }
+                                        AppButton { text: "Salvar atual em " + root.bMode(); variant: "quiet"; enabled: !root.busy && root.bCurrent() !== null; onClicked: root.brightnessSaveCurrent() }
+                                    }
+                                    Text {
+                                        text: "Os botões ±5% gravam e aplicam o novo valor no modo atual (" + root.bMode() + "). Ao trocar o MUX, o asustuf-mux-switch guarda o brilho do modo de origem e aplica o último valor salvo do modo de destino; o log registra o bruto do EC antes de reaplicar."
+                                        color: "#7f90a3"; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true; lineHeight: 1.25
+                                    }
+                                }
                             }
                         }
 

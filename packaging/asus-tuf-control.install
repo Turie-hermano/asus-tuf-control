@@ -1,0 +1,46 @@
+# Scriptlet do pacote asus-tuf-control.
+# O pacman passa a versão completa "pkgver-pkgrel"; o DKMS usa o pkgver, que
+# deve casar com PACKAGE_VERSION em /usr/src/asustufmux-<pkgver>/dkms.conf.
+
+_dkms_module=asustufmux
+
+_dkms_version() {
+    printf '%s\n' "${1%-*}"
+}
+
+post_install() {
+    _ver=$(_dkms_version "$1")
+    dkms add -m "$_dkms_module" -v "$_ver" >/dev/null 2>&1 || true
+    if dkms build -m "$_dkms_module" -v "$_ver"; then
+        dkms install -m "$_dkms_module" -v "$_ver" || true
+    else
+        printf '%s\n' \
+            "AVISO: falha ao compilar asustufmux $_ver no DKMS." \
+            "Instale os headers do kernel em execução (ex.: linux-cachyos-headers" \
+            "ou linux-headers), garanta o driver NVIDIA open e rode:" \
+            "  sudo dkms install -m $_dkms_module -v $_ver" >&2
+    fi
+    cat <<'EOF'
+
+  O módulo asustufmux é carregado somente sob pedido (AUTOINSTALL=no).
+  Rode o preflight read-only antes de qualquer troca de MUX:
+
+      sudo asustuf-mux-preflight
+
+  Ele recusa em vez de adivinhar; um INIT_MUX_DATA que falhe pode deixar o
+  estado de mux do GSP travado até o reboot. Tenha um segundo TTY/SSH ou
+  snapshot antes da primeira troca.
+
+EOF
+}
+
+post_upgrade() {
+    pre_remove "$2"
+    post_install "$1"
+}
+
+pre_remove() {
+    _ver=$(_dkms_version "$1")
+    modprobe -r asustufmux 2>/dev/null || true
+    dkms remove -m "$_dkms_module" -v "$_ver" --all >/dev/null 2>&1 || true
+}
