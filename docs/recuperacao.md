@@ -81,10 +81,9 @@ Detalhes no log `/var/log/asus-tuf-mux/switch-*.log`, incluindo saída do
 - Confira `card0-eDP-2`/`card1-eDP-1` em `/sys/class/drm` e o brilho.
 - **Não suspenda depois de uma troca ao vivo no mesmo boot** (Xid 31/154). O
   estado `/run/asustuf-mux/live-switch.state` é gravado no início da troca; o
-  hook `asustuf-mux-suspend-guard` recusa a suspensão até reiniciar. Um ciclo
-  completo (ida+volta, até 2 trocas) é permitido por boot; um segundo ciclo é
-  recusado por padrão (Xid 13) — `ASUSTUF_MUX_ALLOW_MULTI=1` é só para
-  laboratório/risco.
+  hook `asustuf-mux-suspend-guard` recusa a suspensão até reiniciar. Não há
+  limite de trocas (20 ciclos/40 trocas foram validados sem Xid 13), mas depois
+  de qualquer MUX ao vivo reinicie antes de suspender.
 - Para voltar ao estado Hybrid sem risco de handoff, use o fallback WMI e
   reinicie:
   ```bash

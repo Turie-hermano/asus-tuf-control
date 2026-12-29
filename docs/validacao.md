@@ -179,3 +179,26 @@ retorno isolado.
 
 Próximo passo: repetir alguns ciclos `dgpu`/`igpu` (idealmente em SSH/TTY) e
 depois testar o fallback WMI em uma janela de reboot, se desejado.
+
+
+## Teste de estresse do MUX ao vivo — 20 ciclos (2026-12-29 02:36–02:38) — PASSOU
+
+Executado com `sudo python3 bin/asustuf-mux-stress --cycles 20` no boot
+`99d1c5cc…`, com a mitigação de udev único após `connected`:
+
+- **20 ciclos completos = 40 trocas** (`dgpu` + `igpu`) no mesmo boot, todas
+  `rc=0`;
+- painel correto em todas (`card0-eDP-2 connected` no dGPU, `card1-eDP-1
+  connected` no iGPU), KWin PID **2060 inalterado** em todas as 40 trocas;
+- **0 `NVRM: Xid`** no dmesg (0 Xid 13/31/154), 0 erros críticos;
+- duração por troca ~1,35–1,44 s (ida) e ~1,15–1,82 s (volta); brilho por modo
+  preservado (igpu=11%, dgpu=11%);
+- observação: `nvidia-smi display_active` ocasionalmente apareceu defasado logo
+  após a volta (ex.: `Enabled` no iGPU), mas o connector e o KWin estavam
+  corretos; não é usado como critério de falha no stress;
+- relatório completo em `data/linux/stress-20261229-023639-20ciclos.md` e logs
+  em `/var/log/asus-tuf-mux/stress-20261229-023639/`.
+
+Consequência: a trava de quantidade de trocas por boot foi removida do
+`asustuf-mux-switch`; permanece apenas o guard de suspensão (Xid 31/154) e o
+registro de estado para telemetria.

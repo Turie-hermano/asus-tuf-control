@@ -7,23 +7,16 @@ ser marcado como validado em hardware até ser realmente executado nesta máquin
 
 ## Driver (`asus-tuf-control`)
 
-1. **Mitigação Xid 13 (udev único após `connected`)** — `bin/asustuf-mux-switch`
-   agora faz o loop de `detect` no connector de destino sem disparar udev e só
-   emite `udevadm trigger --action=change` + `settle` uma vez quando o status
-   fica `connected`. Validar em boot limpo:
-   - 1 ciclo `dgpu` → `igpu` (padrão): 0 `NVRM: Xid 13` no dmesg, saída KWin
-     (`eDP-2`/`eDP-1`) e `nvidia-smi display_active` corretos, janela escura
-     aceitável;
-   - ciclos repetidos (somente com `ASUSTUF_MUX_ALLOW_MULTI=1`, laboratório):
-     verificar se o Xid 13 desapareceu; enquanto não validado, manter a regra
-     de **máximo 1 ciclo por boot** (o script já recusa o 2º ciclo por padrão,
-     gravando `/run/asustuf-mux/live-switch.state`).
-2. **Limite de 1 ciclo (ida+volta) por boot** — testar que:
-   - 1ª troca (`dgpu`) grava `boot_id`, `count=1`, `last_target=dgpu`;
-   - volta (`igpu`) ainda é permitida e grava `count=2` (1 ciclo completo);
-   - 3ª tentativa no mesmo boot é recusada (exit 1, sem carregar o módulo/tocar
-     no painel) e `ASUSTUF_MUX_ALLOW_MULTI=1` libera para laboratório;
-   - após reboot o estado some (`/run` tmpfs) e um novo ciclo é permitido.
+1. **Mitigação Xid 13 (udev único após `connected`)** — **VALIDADA em
+   2026-12-29**: `bin/asustuf-mux-stress --cycles 20` fez **20 ciclos = 40
+   trocas** no mesmo boot (KWin PID 2060 inalterado em todas, painel sempre
+   válido, durações ~1,3–1,8 s, **0 `NVRM: Xid`** no dmesg). Evidência em
+   `data/linux/stress-20261229-023639-20ciclos.md`. Ainda vale repetir em boot
+   limpo após mudanças futuras.
+2. **Sem limite de trocas por boot** — a trava de quantidade foi removida
+   depois do teste de estresse. Validar em uso real que trocas ilimitadas no
+   mesmo boot continuam estáveis; `/run/asustuf-mux/live-switch.state` guarda
+   apenas contador/telemetria e o guard de suspensão (não bloqueia trocas).
 3. **Guard de suspensão (Xid 31/154)** — hook
    `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard` + script
    `bin/asustuf-mux-suspend-guard`:
@@ -104,7 +97,9 @@ quando a UI estiver pronta:
 
 - O hook de suspensão bloqueia suspensão após MUX ao vivo **por design** até
   reiniciar; não adicionar bypass via variável de ambiente no systemd-sleep.
-- `ASUSTUF_MUX_ALLOW_MULTI=1` é só para laboratório/risco (Xid 13).
+- Não há mais trava de quantidade de trocas (`ASUSTUF_MUX_ALLOW_MULTI` deixou
+  de ser necessário); a única trava de segurança restante é a suspensão após
+  MUX ao vivo no mesmo boot (Xid 31/154).
 - Nada de ACPI/EC/GPIO/MMIO bruto; continuar usando apenas RM (driver) e
   atributos `asus-armoury` (fallback WMI com reboot).
 
@@ -120,6 +115,8 @@ quando a UI estiver pronta:
 - Guard de suspensão testado com estado temporário: `pre` bloqueia com
   `live-switch.state` (rc=1), permite sem ele (rc=0), `post` rc=0.
 - `makepkg --printsrcinfo` OK (instalação real do pacote/DKMS continua pendente).
-- **Ainda pendente em hardware:** 1 ciclo de MUX sem Xid 13, recusa do 2º ciclo,
-  bloqueio/liberação da suspensão após reboot, fallback WMI, reversão e
-  `switch-only`, instalação via pacote/DKMS.
+- **Validado em 2026-12-29:** 20 ciclos/40 trocas no mesmo boot com 0 `Xid 13`
+  (KWin preservado, painel válido; `data/linux/stress-20261229-023639-20ciclos.md`).
+- **Ainda pendente em hardware:** bloqueio/liberação da suspensão após MUX e
+  após reboot, fallback WMI, reversão e `switch-only`, instalação via
+  pacote/DKMS.

@@ -73,12 +73,14 @@ MUX; carrega o módulo somente sem `allow_switch`.
 - Uso: `sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]`.
 - Exige alvo explícito e a variável `ASUSTUF_MUX_OPT_IN=1`.
 - No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
-- **Limite de 1 ciclo por boot:** ao iniciar a janela escura grava
-  `/run/asustuf-mux/live-switch.state` (`boot_id`, `count`, alvo). Um ciclo
-  completo é **ida + volta = até 2 trocas** (ex.: `dgpu` e depois `igpu`) por
-  boot; o 3º comando no mesmo boot é recusado por padrão (Xid 13 observado nos
-  ciclos 2 e 3; o 1º ciclo passou). `ASUSTUF_MUX_ALLOW_MULTI=1` libera mais
-  ciclos apenas para laboratório/risco.
+- **Sem limite de trocas:** não há trava de quantidade de ciclos por boot. O
+  teste de estresse `bin/asustuf-mux-stress --cycles 20` validou **20 ciclos
+  (40 trocas)** no mesmo boot com **0 `Xid 13`**, KWin preservado e painel
+  válido em todas as trocas (mitigação de udev único após `connected`; ver
+  `data/linux/stress-20261229-023639-20ciclos.md`). `/run/asustuf-mux/live-switch.state`
+  continua sendo gravado (`boot_id`, `count`, alvo) para telemetria e para o
+  guard de suspensão — após qualquer MUX ao vivo, suspender fica bloqueado até
+  reiniciar (Xid 31/154).
 - Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
   os IDs de referência NvDDS.
 - `bin/asustuf-mux-switch` guarda o brilho atual no modo de origem (`igpu` ou
@@ -95,7 +97,10 @@ MUX; carrega o módulo somente sem `allow_switch`.
   (sequência completa) e, se o painel continuar apagado, registra instruções de
   TTY/reboot em vez de tentar ACPI/EC bruto ou reiniciar o compositor de forma
   especulativa.
-- Logs em `/var/log/asus-tuf-mux/`.
+- `bin/asustuf-mux-stress --cycles N`: executa N ciclos completos (ida+volta)
+  em sequência, registra dmesg (Xid 13/31/154/fatal), PID do KWin, painel e
+  `nvidia-smi display_active` por troca; aborta e tenta voltar à iGPU em falha.
+- Logs em `/var/log/asus-tuf-mux/` e `data/linux/` (evidências dos runs).
 
 ### `bin/asustuf-mux-suspend-guard` + hook systemd-sleep
 

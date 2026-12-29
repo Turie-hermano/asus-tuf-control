@@ -35,7 +35,8 @@ package() {
 
   # Scripts de driver (preflight/status/switch/fallback WMI) e fontes.
   install -m755 bin/asustuf-mux-preflight bin/asustuf-mux-status \
-    bin/asustuf-mux-switch bin/asustuf-mux-reboot-wmi "$libdir/bin/"
+    bin/asustuf-mux-switch bin/asustuf-mux-reboot-wmi \
+    bin/asustuf-mux-suspend-guard bin/asustuf-mux-stress "$libdir/bin/"
   install -m644 kernel/asustufmux.c kernel/Makefile kernel/dkms.conf "$libdir/kernel/"
   install -m755 kernel/gen-symvers.sh "$libdir/kernel/"
 
@@ -54,7 +55,6 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/system-sleep"
   install -m755 systemd/asustuf-mux-suspend-guard \
     "$pkgdir/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard"
-  install -m755 bin/asustuf-mux-suspend-guard "$libdir/bin/"
   install -m644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -m644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   for d in arquitetura recuperacao validacao verificacao-futura; do
@@ -67,7 +67,8 @@ package() {
       "asustuf-mux-status:bin/asustuf-mux-status" \
       "asustuf-mux-switch:bin/asustuf-mux-switch" \
       "asustuf-mux-reboot-wmi:bin/asustuf-mux-reboot-wmi" \
-      "asustuf-mux-suspend-guard:bin/asustuf-mux-suspend-guard"; do
+      "asustuf-mux-suspend-guard:bin/asustuf-mux-suspend-guard" \
+      "asustuf-mux-stress:bin/asustuf-mux-stress"; do
     name="${entry%%:*}"
     target="${entry#*:}"
     printf '#!/bin/sh\nexec /usr/local/lib/asustuf-control/%s "$@"\n' "$target" \

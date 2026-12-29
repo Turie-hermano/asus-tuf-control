@@ -14,9 +14,10 @@
 #      detectar o painel (sem disparar udev enquanto desconectado) e só então
 #      dispara udev "change" uma única vez para o KWin reprovar (mitigação Xid 13);
 #   4b. registra em /run/asustuf-mux/live-switch.state que houve troca ao vivo
-#      neste boot: por padrão é permitido UM ciclo completo (ida+volta, até 2
-#      trocas) por boot — o 3º comando é recusado (Xid 13 em ciclos repetidos) e
-#      o hook de suspensão bloqueia suspender depois de MUX ao vivo (Xid 31/154);
+#      neste boot (contador/telemetria). Não há limite de trocas: o teste de
+#      estresse validou 20 ciclos/40 trocas no mesmo boot sem Xid 13 com o udev
+#      único após connected. O hook de suspensão continua bloqueando suspender
+#      depois de qualquer MUX ao vivo no mesmo boot (Xid 31/154);
 #   5. preserva o brilho por modo do MUX (dois níveis: igpu/dgpu, como no
 #      Windows): guarda o valor atual no modo de origem e aplica o último
 #      valor salvo do modo de destino (fallback: mantém o percentual atual);
@@ -44,8 +45,6 @@ Uso: sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-
 Variáveis:
   ASUSTUF_MUX_OPT_IN=1   confirmação explícita obrigatória para trocar o MUX
   ASUSTUF_MUX_LOG_DIR=... diretório de logs (padrão: /var/log/asus-tuf-mux)
-  ASUSTUF_MUX_ALLOW_MULTI=1  permite mais de um ciclo (mais de 2 trocas ida/volta)
-                             no mesmo boot (apenas laboratório/risco: Xid 13)
   ASUSTUF_MUX_RUN_DIR=... diretório de estado (padrão: /run/asustuf-mux)
 
 O script roda o preflight read-only antes de qualquer alteração; se o preflight
@@ -77,9 +76,6 @@ mkdir -p "$LOGDIR" 2>/dev/null || LOGDIR=/tmp
 RUN_DIR="${ASUSTUF_MUX_RUN_DIR:-/run/asustuf-mux}"
 STATE_FILE="$RUN_DIR/live-switch.state"
 BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
-# 1 ciclo completo = ida (iGPU->dGPU) + volta (dGPU->iGPU) = 2 trocas ao vivo.
-# O Xid 13 apareceu nos ciclos 2 e 3 (4ª troca em diante); o 1º ciclo passou.
-MAX_LIVE_SWITCHES_PER_BOOT=2
 
 # Estado persistente só durante o boot (/run é tmpfs): usado para bloquear um
 # segundo ciclo de MUX por boot (Xid 13 observado em ciclos repetidos) e pelo
@@ -88,20 +84,6 @@ state_value() {
     key=$1
     [ -f "$STATE_FILE" ] || return 0
     sed -n "s/^${key}=//p" "$STATE_FILE" 2>/dev/null | head -n 1
-}
-live_guard_blocked() {
-    [ -f "$STATE_FILE" ] || return 1
-    prev_boot=$(state_value boot_id)
-    prev_count=$(state_value count)
-    prev_target=$(state_value last_target)
-    [ "$prev_boot" = "$BOOT_ID" ] || return 1
-    case "${prev_count:-0}" in ''|*[!0-9]*) prev_count=1 ;; esac
-    [ "$prev_count" -ge "$MAX_LIVE_SWITCHES_PER_BOOT" ] || return 1
-    if [ "${ASUSTUF_MUX_ALLOW_MULTI:-0}" = "1" ]; then
-        return 1
-    fi
-    LIVE_GUARD_REASON="já foi feito um ciclo completo de MUX ao vivo neste boot (count=${prev_count} trocas, último alvo=${prev_target:-?}, arquivo $STATE_FILE); o limite é 1 ciclo (ida+volta) por boot para evitar Xid 13 em ciclos repetidos — reinicie para um novo ciclo ou use ASUSTUF_MUX_ALLOW_MULTI=1 (laboratório/risco)"
-    return 0
 }
 mark_live_switch_attempt() {
     target=$1
@@ -165,12 +147,6 @@ fi
 # Processo pai: mostra o preflight e só então destaca o trabalhador.
 # ---------------------------------------------------------------------------
 if [ "${CHILD:-0}" != "1" ]; then
-    if live_guard_blocked; then
-        echo "RECUSA: $LIVE_GUARD_REASON" >&2
-        echo "O painel não foi alterado. Reinicie para zerar o estado do boot" >&2
-        echo "(ou use ASUSTUF_MUX_ALLOW_MULTI=1 explicitamente para laboratório/risco)." >&2
-        exit 1
-    fi
     PF_LOG="$LOGDIR/preflight-$(date +%Y%m%d-%H%M%S).log"
     echo "asustuf-mux-switch: executando preflight somente leitura..."
     if ! sh "$BINDIR/asustuf-mux-preflight" > "$PF_LOG" 2>&1; then
@@ -198,11 +174,6 @@ log() {
     printf '%s\n' "$*" >> "$LOGF"
     sync
 }
-
-if live_guard_blocked; then
-    log "RECUSA: $LIVE_GUARD_REASON"
-    exit 1
-fi
 
 if [ "${PREFLIGHT_OK:-0}" != "1" ]; then
     log "=== preflight somente leitura (chamada pelo trabalhador) ==="
@@ -412,9 +383,9 @@ log "asustufmux carregado (allow_switch=1) com o painel ainda aceso"
 # ======================= JANELA ESCURA COMEÇA AQUI =========================
 DARK_STARTED=1
 if mark_live_switch_attempt "$TARGET" "$PREOPS"; then
-    log "estado do boot registrado em $STATE_FILE (count=$(state_value count)/$MAX_LIVE_SWITCHES_PER_BOOT); limite de 1 ciclo (ida+volta) por boot e suspensão bloqueada até reiniciar"
+    log "estado do boot registrado em $STATE_FILE (count=$(state_value count)); sem limite de trocas; suspensão bloqueada até reiniciar (Xid 31/154)"
 else
-    log "AVISO: não foi possível gravar $STATE_FILE (suspensão/segundo ciclo não serão bloqueados por estado persistente)"
+    log "AVISO: não foi possível gravar $STATE_FILE (o guard de suspensão não verá este MUX ao vivo)"
 fi
 T0=$(date +%s.%N)
 

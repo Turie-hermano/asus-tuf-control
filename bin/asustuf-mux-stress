@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Stress test do MUX ao vivo (asustuf-mux-switch) — uso experimental/root.
+
+Faz N ciclos completos (ida iGPU->dGPU + volta dGPU->iGPU) em sequência,
+coleta dmesg (Xid 13/31/154), PID do KWin,
+status dos connectors e nvidia-smi display_active por troca. Aborta e tenta
+voltar para a iGPU em falha de troca, mudança do KWin ou Xid crítico.
+
+Uso: sudo python3 bin/asustuf-mux-stress --cycles 20
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SWITCH = ROOT / "bin/asustuf-mux-switch"
+PREFLIGHT = ROOT / "bin/asustuf-mux-preflight"
+LOG_ROOT = Path("/var/log/asus-tuf-mux")
+TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
+XID_RE = re.compile(r"NVRM: Xid \(PCI:[^)]+\):\s*(\d+),")
+CRIT_XIDS = {31, 154, 119, 120, 74, 79, 94, 95, 109, 110}
+FATAL_RE = re.compile(r"nvGpuOpsReportFatalError|uvm encountered global fatal error|BUG:|Oops:|general protection fault|Hardware Error|mce:|AER:.*(?:Uncorrected|Fatal|fatal)", re.I)
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run(cmd, timeout=60, env=None):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, out, err + f"\nTIMEOUT {timeout}s"
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def dmesg_lines():
+    rc, out, err = run(["dmesg"], timeout=20)
+    return out.splitlines() if rc == 0 else [f"ERRO dmesg rc={rc}: {err[:200]}"]
+
+
+def line_ts(line):
+    m = TS_RE.match(line)
+    return float(m.group(1)) if m else None
+
+
+def max_ts(lines):
+    mx = 0.0
+    for l in lines:
+        t = line_ts(l)
+        if t is not None and t > mx:
+            mx = t
+    return mx
+
+
+def new_since(lines, ts):
+    out = []
+    for l in lines:
+        t = line_ts(l)
+        if t is None or t > ts + 1e-9:
+            out.append(l)
+    return out
+
+
+def classify_new(lines):
+    xids = []
+    crit = []
+    for l in lines:
+        m = XID_RE.search(l)
+        if m:
+            n = int(m.group(1))
+            xids.append({"xid": n, "line": l.strip()})
+            if n in CRIT_XIDS:
+                crit.append(l.strip())
+        if FATAL_RE.search(l):
+            crit.append(l.strip())
+    return xids, crit
+
+
+def find_conns():
+    ig = nv = None
+    for p in sorted(Path("/sys/class/drm").glob("card*-eDP-*")):
+        card = p.name.split("-", 1)[0]
+        vendor = read_text(Path("/sys/class/drm") / card / "device/vendor")
+        if vendor == "0x10de":
+            nv = p
+        elif vendor in ("0x8086", "0x1002"):
+            ig = p
+    return ig, nv
+
+
+def kwin_pid():
+    rc, out, _ = run(["pgrep", "-x", "kwin_wayland"], timeout=10)
+    return int(out.split()[0]) if rc == 0 and out.split() else None
+
+
+def nvidia_display_active():
+    rc, out, err = run(["nvidia-smi", "--query-gpu=display_active", "--format=csv,noheader"], timeout=15)
+    return out.strip() if rc == 0 else f"erro(rc={rc})"
+
+
+def find_brightness_tool():
+    env = os.environ.get("ASUSTUF_BRIGHTNESS_TOOL")
+    if env and os.access(env, os.X_OK):
+        return env
+    cands = [
+        ROOT.parent / "asus-tuf-armoury/bin/asustuf-brightness",
+        Path("/usr/local/bin/asustuf-brightness"),
+    ]
+    for c in cands:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return shutil.which("asustuf-brightness") or ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cycles", type=int, default=20)
+    ap.add_argument("--switch-timeout", type=float, default=120.0)
+    ap.add_argument("--pause", type=float, default=0.4)
+    ap.add_argument("--log-dir", default="")
+    args = ap.parse_args()
+
+    if os.geteuid() != 0:
+        print("ERRO: rode como root (sudo python3 bin/asustuf-mux-stress --cycles 20)", file=sys.stderr)
+        return 2
+    if not SWITCH.is_file() or not PREFLIGHT.is_file():
+        print("ERRO: scripts do driver não encontrados", file=sys.stderr)
+        return 2
+    ig, nv = find_conns()
+    if not ig or not nv:
+        print(f"ERRO: conectores eDP não encontrados (ig={ig} nv={nv})", file=sys.stderr)
+        return 2
+    if read_text(ig / "status") != "connected" or read_text(nv / "status") == "connected":
+        print(f"ERRO: estado inicial deve ser painel na iGPU (ig={read_text(ig / 'status')}, nv={read_text(nv / 'status')})", file=sys.stderr)
+        return 2
+
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_dir = Path(args.log_dir) if args.log_dir else (LOG_ROOT / f"stress-{ts}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "schema": 1, "started": now_iso(), "cycles_requested": args.cycles,
+        "boot_id": read_text("/proc/sys/kernel/random/boot_id"),
+        "log_dir": str(log_dir), "switches": [], "status": "running",
+    }
+
+    def save():
+        (log_dir / "report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n")
+        lines = ["# Stress MUX ao vivo", "", f"- Iniciado: {result['started']}",
+                 f"- Ciclos pedidos: {args.cycles}", f"- Boot: {result['boot_id']}",
+                 f"- Status: {result['status']}", ""]
+        lines += ["| # | Alvo | rc | dur(s) | Painel | KWin | display_active | Xid | crítico |", "|---|---|---:|---:|---|---|---|---|---|"]
+        for s in result["switches"]:
+            xs = ",".join(str(x["xid"]) for x in s.get("xids") or []) or "-"
+            lines.append(f"| {s['n']} | {s['target']} | {s['rc']} | {s['duration_s']} | {s['panel_ok']} | {s['kwin_pid']} | {s.get('display_active','?')} | {xs} | {s.get('critical') or '-'} |")
+        (log_dir / "report.md").write_text("\n".join(lines) + "\n")
+
+    pre_rc, pre_out, pre_err = run(["sh", str(PREFLIGHT)], timeout=120)
+    (log_dir / "preflight.log").write_text(pre_out + ("\n" + pre_err if pre_err else ""))
+    if pre_rc != 0:
+        result["status"] = "preflight_failed"
+        result["error"] = f"preflight rc={pre_rc}"
+        save()
+        print(result["error"], file=sys.stderr)
+        return 1
+
+    kwin_before = kwin_pid()
+    result["kwin_pid_before"] = kwin_before
+    lines0 = dmesg_lines()
+    last_ts = max_ts(lines0)
+    brightness = find_brightness_tool()
+    base_env = os.environ.copy()
+    base_env.update({
+        "CHILD": "1", "PREFLIGHT_OK": "1", "ASUSTUF_MUX_OPT_IN": "1",
+        "MUX_SELF": str(SWITCH),
+        "ASUSTUF_BRIGHTNESS_TOOL": brightness,
+    })
+    seq = 0
+    aborted = False
+    reason_abort = ""
+    print(f"stress: {args.cycles} ciclos ({args.cycles*2} trocas), logs em {log_dir}", flush=True)
+    for cycle in range(1, args.cycles + 1):
+        for target in ("dgpu", "igpu"):
+            seq += 1
+            exp = (nv, ig) if target == "dgpu" else (ig, nv)
+            logf = log_dir / f"{seq:03d}-{target}.log"
+            env = dict(base_env)
+            env["LOGF"] = str(logf)
+            env["ASUSTUF_MUX_LOG_DIR"] = str(log_dir)
+            if brightness:
+                env["ASUSTUF_BRIGHTNESS_TOOL"] = brightness
+            t0 = time.monotonic()
+            rc, out, err = run(["sh", str(SWITCH), target, "full"], timeout=args.switch_timeout, env=env)
+            dur = round(time.monotonic() - t0, 2)
+            time.sleep(0.25)
+            ig_st, nv_st = read_text(ig / "status"), read_text(nv / "status")
+            panel_ok = (ig_st == "connected" and nv_st != "connected") if target == "igpu" else (nv_st == "connected" and ig_st != "connected")
+            kp = kwin_pid()
+            da = nvidia_display_active()
+            lines1 = dmesg_lines()
+            new = new_since(lines1, last_ts)
+            last_ts = max(last_ts, max_ts(lines1))
+            xids, crit = classify_new(new)
+            rec = {
+                "n": seq, "cycle": cycle, "target": target, "rc": rc, "duration_s": dur,
+                "log": str(logf), "ig_status": ig_st, "nv_status": nv_st, "panel_ok": panel_ok,
+                "kwin_pid": kp, "display_active": da, "xids": xids,
+                "critical": crit[:5], "dmesg_new_count": len(new),
+                "stdout": out[-500:], "stderr": err[-500:],
+            }
+            result["switches"].append(rec)
+            save()
+            xs = ",".join(str(x["xid"]) for x in xids) or "-"
+            print(f"[{seq:03d}/{args.cycles*2}] {target}: rc={rc} dur={dur}s painel_ok={panel_ok} kwin={kp} display={da} xid={xs} crit={len(crit)}", flush=True)
+            bad = (rc != 0 or not panel_ok or kwin_before is None or kp != kwin_before or bool(crit))
+            if bad:
+                aborted = True
+                reason_abort = f"switch {seq} {target}: rc={rc} panel_ok={panel_ok} kwin={kp} (antes {kwin_before}) critical={crit[:2]}"
+                result["abort_reason"] = reason_abort
+                print("ABORTANDO: " + reason_abort, flush=True)
+                break
+            time.sleep(args.pause)
+        if aborted:
+            break
+
+    # garante retorno para a iGPU em caso de abort (com override de multi)
+    if read_text(nv / "status") == "connected" or read_text(ig / "status") != "connected":
+        rec_rc, out_r, err_r = run(
+            ["sh", str(SWITCH), "igpu", "full"], timeout=args.switch_timeout,
+            env={**base_env, "LOGF": str(log_dir / "recovery-igpu.log"), "ASUSTUF_MUX_LOG_DIR": str(log_dir)})
+        result["recovery"] = {"rc": rec_rc, "stdout": out_r[-500:], "stderr": err_r[-500:],
+                              "ig_status": read_text(ig / "status"), "nv_status": read_text(nv / "status")}
+    result["finished"] = now_iso()
+    result["final_panel"] = {"ig": read_text(ig / "status"), "nv": read_text(nv / "status")}
+    result["kwin_pid_after"] = kwin_pid()
+    result["status"] = "aborted" if aborted else "passed"
+    save()
+    print(f"RESULTADO: {result['status']}; ciclos={args.cycles}; trocas={len(result['switches'])}; "
+          f"painel_final ig={result['final_panel']['ig']} nv={result['final_panel']['nv']}; "
+          f"kwin={result['kwin_pid_after']} (antes {kwin_before}); relatório={log_dir/'report.md'}", flush=True)
+    return 0 if result["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
