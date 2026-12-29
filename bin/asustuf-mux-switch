@@ -16,8 +16,9 @@
 #   4b. registra em /run/asustuf-mux/live-switch.state que houve troca ao vivo
 #      neste boot (contador/telemetria). Não há limite de trocas: o teste de
 #      estresse validou 20 ciclos/40 trocas no mesmo boot sem Xid 13 com o udev
-#      único após connected. O hook de suspensão continua bloqueando suspender
-#      depois de qualquer MUX ao vivo no mesmo boot (Xid 31/154);
+#      único após connected. O hook de suspensão bloqueia apenas painel no MUX
+#      dGPU ou Xid/UVM fatal no dmesg (Xid 31/154); ciclos saudáveis na iGPU
+#      permitem suspender (validado após 20 ciclos/40 trocas);
 #   5. preserva o brilho por modo do MUX (dois níveis: igpu/dgpu, como no
 #      Windows): guarda o valor atual no modo de origem e aplica o último
 #      valor salvo do modo de destino (fallback: mantém o percentual atual);

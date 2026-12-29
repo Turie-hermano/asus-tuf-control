@@ -78,9 +78,8 @@ MUX; carrega o módulo somente sem `allow_switch`.
   (40 trocas)** no mesmo boot com **0 `Xid 13`**, KWin preservado e painel
   válido em todas as trocas (mitigação de udev único após `connected`; ver
   `data/linux/stress-20261229-023639-20ciclos.md`). `/run/asustuf-mux/live-switch.state`
-  continua sendo gravado (`boot_id`, `count`, alvo) para telemetria e para o
-  guard de suspensão — após qualquer MUX ao vivo, suspender fica bloqueado até
-  reiniciar (Xid 31/154).
+  continua sendo gravado (`boot_id`, `count`, alvo) apenas para telemetria; não
+  bloqueia trocas nem suspensão por si só (ver guard de suspensão abaixo).
 - Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
   os IDs de referência NvDDS.
 - `bin/asustuf-mux-switch` guarda o brilho atual no modo de origem (`igpu` ou
@@ -106,10 +105,16 @@ MUX; carrega o módulo somente sem `allow_switch`.
 
 - Instalado em `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard`
   (wrapper que chama o script em `bin/`).
-- No `pre`, recusa a suspensão (`exit 1`) se `/run/asustuf-mux/live-switch.state`
-  existe (qualquer MUX ao vivo neste boot) ou se o painel está conectado na
-  dGPU (`vendor 0x10de`), evitando `NVRM Xid 31/154` e UVM fatal observados ao
-  suspender após MUX. `/run` é limpo no reboot; `post` apenas registra.
+- No `pre`, recusa a suspensão (`exit 1`) somente se:
+  1. o painel interno está conectado na dGPU (`vendor 0x10de` — cenário do 1º
+     run noturno com Xid 31/154); ou
+  2. há `NVRM: Xid`/`nvGpuOpsReportFatalError`/UVM fatal no dmesg do boot
+     (cenário do 2º run noturno, que teve Xid 13 antes do Xid 31/154).
+- `/run/asustuf-mux/live-switch.state` é registrado no log como telemetria, mas
+  **não bloqueia sozinho**: teste de escopo em 2026-12-29 após 20 ciclos/40
+  trocas retornando à iGPU + suspensão logind/RTC 30 s passou sem Xid, com KWin
+  e painel preservados (`data/linux/suspend-after-mux-20261229-024724.md`).
+  `/run` é limpo no reboot; `post` apenas registra.
 - Log em `/var/log/asus-tuf-mux/suspend-guard.log`.
 
 ### `bin/asustuf-mux-reboot-wmi`

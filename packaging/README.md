@@ -9,7 +9,7 @@ Este pacote é o **driver de MUX ao vivo** para o ASUS TUF FX507VV:
   com wrappers em `/usr/local/bin/`;
 - unidade opt-in `asustuf-mux-switch@.service`;
 - hook systemd-sleep `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard`
-  (bloqueia suspensão com MUX dGPU ou após MUX ao vivo no mesmo boot —
+  (bloqueia suspensão com painel no MUX dGPU ou com Xid/UVM fatal no dmesg —
   Xid 31/154);
 - `asustuf-control.install` registra/compila/instala o DKMS no `post_install`.
 

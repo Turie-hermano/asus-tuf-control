@@ -200,5 +200,20 @@ Executado com `sudo python3 bin/asustuf-mux-stress --cycles 20` no boot
   em `/var/log/asus-tuf-mux/stress-20261229-023639/`.
 
 Consequência: a trava de quantidade de trocas por boot foi removida do
-`asustuf-mux-switch`; permanece apenas o guard de suspensão (Xid 31/154) e o
-registro de estado para telemetria.
+`asustuf-mux-switch`; permanece apenas o registro de estado para telemetria.
+
+## Suspensão após ciclos de MUX em uso real — 2026-12-29 02:47 — PASSOU
+
+Depois de **42 trocas ao vivo no mesmo boot** (20 ciclos do stress + 1 ciclo
+normal via helper), painel de volta na iGPU, AC, perfil `performance`,
+`cardwired` ativo Hybrid, KWin PID 2060, Firefox/Comfy abertos:
+
+- `rtcwake -m no -s 30` + `systemctl suspend` (logind): `PM: suspend entry
+  (s2idle)` 02:47:24 → `PM: suspend exit` 02:47:57 (~34 s);
+- RTC `rtc0` IRQ incrementou (0→1); KWin 2060, painel iGPU, brilho 11%,
+  `cardwired`/`asusd`/`nvidia-powerd` preservados;
+- **0 `NVRM: Xid`** (nenhum Xid 13/31/154) e 0 UVM fatal no dmesg novo/completo.
+
+Escopo corrigido: o guard de suspensão agora bloqueia somente painel no **MUX
+dGPU** ou Xid/UVM fatal no dmesg; o bloqueio anterior por qualquer MUX ao vivo
+era amplo demais. Evidência em `data/linux/suspend-after-mux-20261229-024724.md`.

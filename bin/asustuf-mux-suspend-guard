@@ -3,18 +3,21 @@
 # asustufmux. É instalado em /usr/lib/systemd/system-sleep/ pelo pacote
 # asus-tuf-control (ou copiado manualmente como 10-asustuf-mux-guard).
 #
-# Motivo: neste ASUS TUF FX507VV (RTX 4060 open 620.85.02) foi observado
-#   - suspender com o painel no MUX dGPU; e
-#   - suspender depois de qualquer troca ao vivo do MUX no mesmo boot
-#   => NVRM Xid 31 + Xid 154 (recuperação = OS Reboot) e depois UVM fatal 0x60.
-#
-# O hook 'pre' recusa (exit 1) a suspensão quando:
-#   1. existe /run/asustuf-mux/live-switch.state (gravado por
-#      asustuf-mux-switch antes de tocar no RM; /run é limpo no reboot); ou
-#   2. o painel interno está conectado na dGPU (vendor PCI 0x10de).
-#
-# Não há override por variável de ambiente no systemd-sleep; para suspender
-# depois de um MUX ao vivo, reinicie. 'post' apenas registra e sai 0.
+# Escopo (revisado em 2026-12-29 após teste de uso real):
+#   - NÃO bloquear apenas porque houve MUX ao vivo no boot. O teste após 20
+#     ciclos/40 trocas (com retorno à iGPU) + suspensão logind/RTC 30 s passou
+#     sem Xid (KWin preservado, RTC irq+1, 0 NVRM: Xid). O escopo anterior
+#     ("qualquer MUX ao vivo bloqueia suspensão") era largo demais.
+#   - BLOQUEAR (exit 1 no 'pre') quando:
+#       1. o painel interno está conectado na dGPU (MUX dGPU) — cenário do 1º
+#          run noturno que teve Xid 31/154; ou
+#       2. há NVRM: Xid / nvGpuOpsReportFatalError / UVM fatal no dmesg desde o
+#          boot — cenário do 2º run noturno (Xid 13 antes do Xid 31/154).
+#   - /run/asustuf-mux/live-switch.state é apenas registrado no log (telemetria);
+#     não bloqueia sozinho.
+#   - 'post' apenas registra e sai 0.
+# Não há override por variável de ambiente no systemd-sleep; se houver Xid ou
+# painel na dGPU, reinicie antes de suspender.
 set -u
 
 MODE=${1:-pre}
@@ -33,30 +36,39 @@ if [ "$MODE" = "post" ]; then
 fi
 
 reason=""
-if [ -f "$STATE_FILE" ]; then
-    state_summary=$(tr '\n' ' ' < "$STATE_FILE" 2>/dev/null | sed 's/[[:space:]]\+/ /g')
-    reason="houve troca ao vivo do MUX neste boot (${state_summary:-estado presente em $STATE_FILE}); Xid 31/154 já foi observado ao suspender após MUX"
-fi
+# 1) painel interno conectado na dGPU (MUX dGPU) - nunca suspender assim
+for conn in /sys/class/drm/card*-eDP-*/status; do
+    [ -e "$conn" ] || continue
+    [ "$(cat "$conn" 2>/dev/null || true)" = "connected" ] || continue
+    card_dir=${conn%/eDP-*}
+    vendor=$(cat "$card_dir/device/vendor" 2>/dev/null || true)
+    if [ "$vendor" = "0x10de" ]; then
+        reason="painel interno conectado na dGPU (${conn}); não suspender com o MUX dGPU"
+        break
+    fi
+done
 
+# 2) Xid/UVM fatal desde o boot (estado gráfico anormal; Xid 13 antecedeu o
+#    Xid 31/154 no 2º run noturno). dmesg é legível pelo root do systemd-sleep.
 if [ -z "$reason" ]; then
-    for conn in /sys/class/drm/card*-eDP-*/status; do
-        [ -e "$conn" ] || continue
-        [ "$(cat "$conn" 2>/dev/null || true)" = "connected" ] || continue
-        card_dir=${conn%/eDP-*}
-        vendor=$(cat "$card_dir/device/vendor" 2>/dev/null || true)
-        if [ "$vendor" = "0x10de" ]; then
-            reason="painel interno conectado na dGPU (${conn}); não suspender com o MUX dGPU"
-            break
-        fi
-    done
+    dm=$(dmesg 2>/dev/null || true)
+    xid_line=$(printf '%s\n' "$dm" | grep -m1 -E 'NVRM: Xid|nvGpuOpsReportFatalError|uvm encountered global fatal error' || true)
+    if [ -n "$xid_line" ]; then
+        reason="há Xid/UVM fatal no dmesg deste boot (${xid_line}); reinicie antes de suspender"
+    fi
 fi
 
 if [ -n "$reason" ]; then
     log "SUSPENSÃO BLOQUEADA: $reason"
     echo "asustuf-mux-suspend-guard: suspensão bloqueada: $reason" >&2
-    echo "asustuf-mux-suspend-guard: reinicie o sistema para limpar o estado do boot e voltar a suspender." >&2
+    echo "asustuf-mux-suspend-guard: reinicie o sistema antes de suspender." >&2
     exit 1
 fi
 
-log "suspensão permitida (sem MUX ao vivo neste boot e painel na iGPU)"
+if [ -f "$STATE_FILE" ]; then
+    state_summary=$(tr '\n' ' ' < "$STATE_FILE" 2>/dev/null | sed 's/[[:space:]]\+/ /g')
+    log "suspensão permitida: painel na iGPU e sem Xid/UVM fatal no dmesg; estado de MUX ao vivo presente (${state_summary:-presente}) — validado após 20 ciclos/40 trocas"
+else
+    log "suspensão permitida: painel na iGPU e sem Xid/UVM fatal no dmesg (sem MUX ao vivo neste boot)"
+fi
 exit 0

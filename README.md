@@ -111,11 +111,15 @@ níveis `igpu`/`dgpu`, como no Windows) usando `asustuf-brightness` do repo de
 software/`PATH`; o log registra o bruto do EC antes de reaplicar.
 
 O hook `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard` (script
-`bin/asustuf-mux-suspend-guard`) recusa suspender quando há MUX ao vivo neste
-boot ou o painel está no MUX dGPU (mitigação `Xid 31/154`), registrando em
-`/var/log/asus-tuf-mux/suspend-guard.log`. O estado
-`/run/asustuf-mux/live-switch.state` é mantido só para telemetria/guard, sem
-limitar trocas; após um MUX ao vivo, reinicie antes de suspender.
+`bin/asustuf-mux-suspend-guard`) bloqueia a suspensão **somente** quando o
+painel está no MUX dGPU ou quando há `NVRM: Xid`/UVM fatal no dmesg do boot
+(mitigação `Xid 31/154`), registrando em
+`/var/log/asustuf-mux/suspend-guard.log`. O escopo foi refinado em 2026-12-29:
+após 20 ciclos/40 trocas retornando à iGPU, `rtcwake`+`systemctl suspend`
+(logind, 30 s) passou sem Xid, com KWin/brilho/painel preservados (evidência em
+`data/linux/suspend-after-mux-20261229-024724.md`). O estado
+`/run/asustuf-mux/live-switch.state` é mantido só para telemetria, sem limitar
+trocas nem bloquear suspensão sozinho.
 
 Logs: `/var/log/asus-tuf-mux/switch-*.log` e `preflight-*.log` (ou
 `ASUSTUF_MUX_LOG_DIR`).

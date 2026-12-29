@@ -17,18 +17,21 @@ ser marcado como validado em hardware até ser realmente executado nesta máquin
    depois do teste de estresse. Validar em uso real que trocas ilimitadas no
    mesmo boot continuam estáveis; `/run/asustuf-mux/live-switch.state` guarda
    apenas contador/telemetria e o guard de suspensão (não bloqueia trocas).
-3. **Guard de suspensão (Xid 31/154)** — hook
+3. **Guard de suspensão (Xid 31/154) — escopo refinado em 2026-12-29** — hook
    `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard` + script
    `bin/asustuf-mux-suspend-guard`:
-   - boot limpo sem MUX ao vivo: `systemctl suspend` funciona (exit 0 do hook);
-   - após qualquer troca ao vivo no mesmo boot (mesmo revertida): `pre` retorna
-     1, `systemctl suspend` é abortado e fica registrado em
-     `/var/log/asus-tuf-mux/suspend-guard.log`;
-   - painel no MUX dGPU: `pre` bloqueia mesmo sem marker;
-   - após reboot: suspensão volta a ser permitida.
-   - Validar também que o hook foi instalado pelo pacote em
-     `/usr/lib/systemd/system-sleep/` e que `bin/asustuf-mux-suspend-guard` está
-     em `/usr/local/lib/asustuf-control/bin/` + wrapper `/usr/local/bin/`.
+   - **testado em uso real:** após 20 ciclos/40 trocas + retorno à iGPU +
+     `rtcwake -m no -s 30` + `systemctl suspend` (logind): passou, 0 Xid,
+     KWin/brilho/painel preservados, RTC IRQ incrementou
+     (`data/linux/suspend-after-mux-20261229-024724.md`); o bloqueio anterior
+     por "qualquer MUX ao vivo" era escopo largo demais;
+   - `pre` agora bloqueia apenas: (a) painel conectado na dGPU (vendor `0x10de`)
+     ou (b) `NVRM: Xid`/`nvGpuOpsReportFatalError`/UVM fatal no dmesg do boot;
+   - `/run/asustuf-mux/live-switch.state` é telemetria e não bloqueia sozinho;
+   - validado com log: permite com state file + painel iGPU + dmesg limpo
+     (rc=0), bloqueia com Xid simulado no dmesg (rc=1); falta validar o bloqueio
+     real com painel no MUX dGPU e a instalação pelo pacote
+     (`/usr/lib/systemd/system-sleep/` + wrapper `/usr/local/bin/`).
 4. **Fallback WMI (`asustuf-mux-reboot-wmi`)** — ainda não executado em
    hardware: testar `hybrid`/`dgpu`/`igpu` com reboot e conferir
    `gpu_mux_mode`/`dgpu_disable` e o painel após reiniciar (rota separada, não
@@ -95,8 +98,9 @@ quando a UI estiver pronta:
 
 ## Observações de segurança
 
-- O hook de suspensão bloqueia suspensão após MUX ao vivo **por design** até
-  reiniciar; não adicionar bypass via variável de ambiente no systemd-sleep.
+- O hook de suspensão bloqueia **somente** painel no MUX dGPU ou Xid/UVM fatal
+  no dmesg; não adicionar bypass via variável de ambiente no systemd-sleep. Não
+  suspender com o painel no MUX dGPU (Xid 31/154 confirmado nesse cenário).
 - Não há mais trava de quantidade de trocas (`ASUSTUF_MUX_ALLOW_MULTI` deixou
   de ser necessário); a única trava de segurança restante é a suspensão após
   MUX ao vivo no mesmo boot (Xid 31/154).
@@ -117,6 +121,6 @@ quando a UI estiver pronta:
 - `makepkg --printsrcinfo` OK (instalação real do pacote/DKMS continua pendente).
 - **Validado em 2026-12-29:** 20 ciclos/40 trocas no mesmo boot com 0 `Xid 13`
   (KWin preservado, painel válido; `data/linux/stress-20261229-023639-20ciclos.md`).
-- **Ainda pendente em hardware:** bloqueio/liberação da suspensão após MUX e
-  após reboot, fallback WMI, reversão e `switch-only`, instalação via
+- **Ainda pendente em hardware:** bloqueio real do guard com painel no MUX
+  dGPU e com Xid real, fallback WMI, reversão e `switch-only`, instalação via
   pacote/DKMS.

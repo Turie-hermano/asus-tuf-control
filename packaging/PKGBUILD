@@ -50,8 +50,8 @@ package() {
          "$dkmsdir/dkms.conf"
 
   install -m644 systemd/asustuf-mux-switch@.service "$pkgdir/usr/lib/systemd/system/"
-  # Hook do systemd-sleep: bloqueia suspensão com MUX dGPU ou após MUX ao vivo
-  # no mesmo boot (NVRM Xid 31/154). Wrapper chama o guard em libdir/bin.
+  # Hook do systemd-sleep: bloqueia suspensão com painel no MUX dGPU ou com
+  # Xid/UVM fatal no dmesg (NVRM Xid 31/154). Wrapper chama o guard em libdir/bin.
   install -d "$pkgdir/usr/lib/systemd/system-sleep"
   install -m755 systemd/asustuf-mux-suspend-guard \
     "$pkgdir/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard"

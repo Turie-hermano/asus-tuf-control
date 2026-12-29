@@ -79,11 +79,12 @@ Detalhes no log `/var/log/asus-tuf-mux/switch-*.log`, incluindo saída do
 - Verifique o log (`OK: painel em ...`, `SESSÃO PRESERVADA` se o PID do KWin
   ficou igual).
 - Confira `card0-eDP-2`/`card1-eDP-1` em `/sys/class/drm` e o brilho.
-- **Não suspenda depois de uma troca ao vivo no mesmo boot** (Xid 31/154). O
-  estado `/run/asustuf-mux/live-switch.state` é gravado no início da troca; o
-  hook `asustuf-mux-suspend-guard` recusa a suspensão até reiniciar. Não há
-  limite de trocas (20 ciclos/40 trocas foram validados sem Xid 13), mas depois
-  de qualquer MUX ao vivo reinicie antes de suspender.
+- **Suspensão:** não suspenda com o painel no **MUX dGPU** nem se houver
+  `NVRM: Xid`/UVM fatal no dmesg do boot (o hook `asustuf-mux-suspend-guard`
+  bloqueia esses casos; Xid 31/154 já foi observado neles). Depois de ciclos
+  saudáveis retornando à iGPU, a suspensão foi validada (20 ciclos/40 trocas +
+  suspensão logind/RTC 30 s sem Xid). Não há limite de trocas por boot; o
+  arquivo `/run/asustuf-mux/live-switch.state` é apenas telemetria.
 - Para voltar ao estado Hybrid sem risco de handoff, use o fallback WMI e
   reinicie:
   ```bash
