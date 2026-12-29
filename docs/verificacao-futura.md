@@ -18,12 +18,12 @@ ser marcado como validado em hardware até ser realmente executado nesta máquin
      verificar se o Xid 13 desapareceu; enquanto não validado, manter a regra
      de **máximo 1 ciclo por boot** (o script já recusa o 2º ciclo por padrão,
      gravando `/run/asustuf-mux/live-switch.state`).
-2. **Limite de 1 ciclo por boot** — testar que:
-   - 1ª troca grava `boot_id`, `count=1`, `last_target` em
-     `/run/asustuf-mux/live-switch.state`;
-   - 2ª tentativa no mesmo boot é recusada (exit 1, sem carregar o módulo/tocar
+2. **Limite de 1 ciclo (ida+volta) por boot** — testar que:
+   - 1ª troca (`dgpu`) grava `boot_id`, `count=1`, `last_target=dgpu`;
+   - volta (`igpu`) ainda é permitida e grava `count=2` (1 ciclo completo);
+   - 3ª tentativa no mesmo boot é recusada (exit 1, sem carregar o módulo/tocar
      no painel) e `ASUSTUF_MUX_ALLOW_MULTI=1` libera para laboratório;
-   - após reboot o estado some (`/run` tmpfs) e uma nova troca é permitida.
+   - após reboot o estado some (`/run` tmpfs) e um novo ciclo é permitido.
 3. **Guard de suspensão (Xid 31/154)** — hook
    `/usr/lib/systemd/system-sleep/asustuf-mux-suspend-guard` + script
    `bin/asustuf-mux-suspend-guard`:

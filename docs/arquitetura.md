@@ -74,9 +74,11 @@ MUX; carrega o módulo somente sem `allow_switch`.
 - Exige alvo explícito e a variável `ASUSTUF_MUX_OPT_IN=1`.
 - No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
 - **Limite de 1 ciclo por boot:** ao iniciar a janela escura grava
-  `/run/asustuf-mux/live-switch.state` (`boot_id`, `count`, alvo); um segundo
-  ciclo no mesmo boot é recusado por padrão (Xid 13 observado em ciclos
-  repetidos). `ASUSTUF_MUX_ALLOW_MULTI=1` libera apenas para laboratório/risco.
+  `/run/asustuf-mux/live-switch.state` (`boot_id`, `count`, alvo). Um ciclo
+  completo é **ida + volta = até 2 trocas** (ex.: `dgpu` e depois `igpu`) por
+  boot; o 3º comando no mesmo boot é recusado por padrão (Xid 13 observado nos
+  ciclos 2 e 3; o 1º ciclo passou). `ASUSTUF_MUX_ALLOW_MULTI=1` libera mais
+  ciclos apenas para laboratório/risco.
 - Descobre cards/connectors por vendor PCI; lê o EDID real do conector; recusa
   os IDs de referência NvDDS.
 - `bin/asustuf-mux-switch` guarda o brilho atual no modo de origem (`igpu` ou

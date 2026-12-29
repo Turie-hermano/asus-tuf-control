@@ -100,8 +100,9 @@ sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu switch-only
 ```
 
 O script roda o preflight, recusa um segundo ciclo no mesmo boot por padrão
-(`/run/asustuf-mux/live-switch.state`; `ASUSTUF_MUX_ALLOW_MULTI=1` só para
-laboratório), carrega o módulo com `allow_switch=1`, executa a sequência RM
+(`/run/asustuf-mux/live-switch.state`: **1 ciclo completo = ida + volta, até 2
+trocas**; `ASUSTUF_MUX_ALLOW_MULTI=1` só para laboratório), carrega o módulo com
+`allow_switch=1`, executa a sequência RM
 completa (ou INIT+SWITCH no `switch-only`), libera o connector de origem, força
 detecção no destino **sem disparar udev enquanto desconectado**, dispara udev
 `change` único após `connected` (mitigação `Xid 13`) e valida o connector com
