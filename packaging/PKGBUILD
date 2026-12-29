@@ -7,7 +7,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Driver de MUX ao vivo para ASUS TUF FX507VV: módulo asustufmux (DKMS) e scripts asustuf-mux-*"
 arch=('x86_64')
-url="https://github.com/turiehermano24-tech/asus-tuf-control"
+url="https://github.com/Turie-hermano/asus-tuf-control"
 license=('MIT')
 depends=('dkms' 'kmod' 'zstd' 'python' 'pciutils')
 makedepends=('git')
@@ -18,7 +18,7 @@ optdepends=('nvidia-open: módulos open da NVIDIA que exportam nvidia_get_rm_ops
             'linux-cachyos-headers: headers para compilar o módulo no CachyOS'
             'acpi_call-dkms: leitura ACPI opcional MXDS/MXDM no preflight')
 install="${pkgname}.install"
-source=("git+https://github.com/turiehermano24-tech/asus-tuf-control.git#branch=asus-tuf-fx507vv")
+source=("git+https://github.com/Turie-hermano/asus-tuf-control.git#branch=asus-tuf-fx507vv")
 sha256sums=('SKIP')
 
 package() {

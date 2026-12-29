@@ -1,5 +1,7 @@
 # asus-tuf-control
 
+Projeto pessoal desenvolvido com assistência de IA, validado em hardware próprio.
+
 **Driver de MUX ao vivo para o ASUS TUF Gaming F15 FX507VV** (BIOS
 FX507VV.332, Intel UHD + RTX 4060 Laptop, painel BOE0B68 / NE156QHM-NY1).
 
@@ -8,7 +10,7 @@ NVIDIA open, ABI `620.85.02`), os scripts de preflight/status/troca ao
 vivo/fallback WMI, a unidade systemd opt-in e a documentação do driver.
 
 > **O software (Armoury recriado / TUF Control) fica em repositório separado:**
-> **[asus-tuf-armoury](https://github.com/turiehermano24-tech/asus-tuf-armoury)**.
+> **[asus-tuf-armoury](https://github.com/Turie-hermano/asus-tuf-armoury)**.
 > Ele usa este repositório como **driver obrigatório** (submódulo `driver/` ou
 > pacote `asus-tuf-control`) e fornece UI Qt6/QML + Kirigami, daemon D-Bus em
 > Rust (`asustufd`), helper privilegiado, GameVisual, áudio, bateria/política,
