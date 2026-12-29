@@ -107,3 +107,19 @@ quando a UI estiver pronta:
 - `ASUSTUF_MUX_ALLOW_MULTI=1` é só para laboratório/risco (Xid 13).
 - Nada de ACPI/EC/GPIO/MMIO bruto; continuar usando apenas RM (driver) e
   atributos `asus-armoury` (fallback WMI com reboot).
+
+## Verificado em 2026-12-29 (sem reboot, com sudo temporário)
+
+- `make -C kernel` OK no kernel `7.4.0-3-cachyos`; `modinfo` OK (ABI
+  `620.85.02`, `allow_switch`, vermagic).
+- `sh -n` OK em todos os scripts (`preflight`, `status`, `switch`,
+  `reboot-wmi`, `suspend-guard` e hook systemd-sleep).
+- `sudo sh bin/asustuf-mux-preflight` **PASS** (read-only, `allow_switch=0`):
+  DMI ASUS, EDID real, ABI, NvDDS MXDS/MXDM, `muxDisplayMask=0x80000800`,
+  display eDP `DYNAMIC(switchable)`, `muxStatus=0x11`; módulo descarregado.
+- Guard de suspensão testado com estado temporário: `pre` bloqueia com
+  `live-switch.state` (rc=1), permite sem ele (rc=0), `post` rc=0.
+- `makepkg --printsrcinfo` OK (instalação real do pacote/DKMS continua pendente).
+- **Ainda pendente em hardware:** 1 ciclo de MUX sem Xid 13, recusa do 2º ciclo,
+  bloqueio/liberação da suspensão após reboot, fallback WMI, reversão e
+  `switch-only`, instalação via pacote/DKMS.
