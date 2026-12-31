@@ -359,6 +359,27 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
 load_asustufmux() {
+    # Barreira final antes de qualquer insmod/modprobe: nunca carrega o módulo
+    # se o gate read-only de compatibilidade recusar (modelo/kernel/vermagic/
+    # ABI NVIDIA). force=1 nunca é usado aqui.
+    if ! sh "$BINDIR/asustuf-mux-compat" assert >/dev/null 2>&1; then
+        log "RECUSA: compatibilidade multi-kernel falhou; insmod/modprobe não será tentado."
+        return 1
+    fi
+    # Prefere o módulo instalado compatível para o kernel atual (DKMS); se não
+    # houver, usa o .ko local do checkout.
+    inst=""
+    if command -v modinfo >/dev/null 2>&1; then
+        inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -n "$inst" ] && [ -f "$inst" ] && command -v modinfo >/dev/null 2>&1; then
+        kv=$(modinfo -F vermagic "$inst" 2>/dev/null | awk '{print $1}')
+        if [ "$kv" = "$(uname -r)" ]; then
+            # shellcheck disable=SC2086  # MODARGS precisa virar dois parâmetros
+            insmod "$inst" allow_switch=1 $MODARGS
+            return $?
+        fi
+    fi
     if [ -f "$DIR/asustufmux.ko" ]; then
         # shellcheck disable=SC2086  # MODARGS precisa virar dois parâmetros
         insmod "$DIR/asustufmux.ko" allow_switch=1 $MODARGS

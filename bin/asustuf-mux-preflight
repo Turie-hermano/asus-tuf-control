@@ -67,6 +67,28 @@ fi
 say "asustuf-mux preflight (adaptação ASUS TUF do predator-mux - experimental)"
 say "========================================================================"
 
+# --- 0. compatibilidade multi-kernel (somente leitura) -------------------
+# Barreira antes de root/carregar módulo/avaliar ACPI: se modelo, kernel,
+# vermagic do módulo ou ABI NVIDIA não casarem, recusa sem insmod.
+say
+say "[0] compatibilidade multi-kernel (somente leitura)"
+COMPAT="$DIR/bin/asustuf-mux-compat"
+if [ ! -f "$COMPAT" ]; then
+    bad "asustuf-mux-compat ausente em $COMPAT; recusando sem carregar módulo"
+    say
+    say "RECUSA: não foi possível validar compatibilidade multi-kernel."
+    exit 1
+fi
+COMPAT_TEXT=$(sh "$COMPAT" status 2>&1 || true)
+printf '%s\n' "$COMPAT_TEXT" | sed 's/^/  | /'
+if ! sh "$COMPAT" assert >/dev/null 2>&1; then
+    say
+    say "RECUSA: compatibilidade multi-kernel falhou (veja motivos acima)."
+    say "Nada foi carregado, nenhuma ACPI foi avaliada e nenhum módulo foi alterado."
+    exit 1
+fi
+ok "compatibilidade multi-kernel confirmada (modelo/kernel/módulo/ABI NVIDIA)"
+
 # --- 1. privilégios -------------------------------------------------------
 say
 say "[1] privilégios"
@@ -331,21 +353,31 @@ say
 say "[6] módulo asustufmux"
 LOAD_KIND=""
 MODFILE=""
-if [ -f "$BIN_KO" ]; then
+INSTALLED_KO=""
+if command -v modinfo >/dev/null 2>&1; then
+    inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1)
+    if [ -n "$inst" ] && [ -f "$inst" ]; then
+        INSTALLED_KO=$inst
+        inst_kv=$(modinfo -F vermagic "$inst" 2>/dev/null | awk '{print $1}')
+        if [ "$inst_kv" = "$(uname -r)" ]; then
+            LOAD_KIND=modprobe
+            MODFILE=$inst
+            ok "módulo instalado compatível (modprobe): $inst"
+        fi
+    fi
+fi
+if [ -z "$LOAD_KIND" ] && [ -f "$BIN_KO" ]; then
     LOAD_KIND=insmod
     MODFILE=$BIN_KO
     ok "módulo compilado no checkout: $BIN_KO"
-elif command -v modinfo >/dev/null 2>&1; then
-    inst=$(modinfo -k "$(uname -r)" -n asustufmux 2>/dev/null | head -n 1)
-    if [ -n "$inst" ] && [ -f "$inst" ]; then
-        LOAD_KIND=modprobe
-        MODFILE=$inst
-        ok "módulo instalado (modprobe): $inst"
-    else
+elif [ -z "$LOAD_KIND" ]; then
+    if [ -n "$INSTALLED_KO" ]; then
+        bad "módulo instalado $INSTALLED_KO tem vermagic incompatível com $(uname -r)"
+    elif command -v modinfo >/dev/null 2>&1; then
         bad "asustufmux não compilado/instalado - rode: make -C $DIR/kernel (ou instale via DKMS)"
+    else
+        bad "asustufmux.ko ausente e modinfo indisponível - rode: make -C $DIR/kernel"
     fi
-else
-    bad "asustufmux.ko ausente e modinfo indisponível - rode: make -C $DIR/kernel"
 fi
 
 if [ -n "$MODFILE" ] && command -v modinfo >/dev/null 2>&1; then
@@ -379,7 +411,7 @@ else
         rc=0
         case "$LOAD_KIND" in
             insmod)
-                insmod "$BIN_KO" manfid="$MANF" productid="$PROD" 2>/dev/null || rc=$?
+                insmod "$MODFILE" manfid="$MANF" productid="$PROD" 2>/dev/null || rc=$?
                 ;;
             modprobe)
                 modprobe asustufmux manfid="$MANF" productid="$PROD" 2>/dev/null || rc=$?

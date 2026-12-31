@@ -72,8 +72,14 @@ make -C kernel clean
 
 O `gen-symvers.sh` lê o CRC de `nvidia_get_rm_ops` do `nvidia.ko` do kernel
 alvo (regerado a cada build pelo Makefile). Para instalar o módulo via DKMS:
-veja `packaging/PKGBUILD` e `kernel/dkms.conf` (`AUTOINSTALL="no"` de
-propósito: o módulo só carrega sob pedido).
+veja `packaging/PKGBUILD` e `kernel/dkms.conf`. `AUTOINSTALL="yes"` é o
+caminho multi-kernel: o DKMS compila/instala o `.ko` para cada kernel, mas
+**não carrega** o módulo no boot nem autoriza troca; `asustuf-mux-compat` e o
+preflight continuam obrigatórios a cada tentativa. Sem DKMS/headers, o fallback
+é seguro: se o único `.ko` local for de outro kernel, o compat recusa
+(`kernel_mismatch`) sem `insmod`. DKMS também não resolve mudança de ABI das
+structs RM da NVIDIA (`620.85.02`): isso exige revisar os headers e atualizar o
+módulo.
 
 O software (`asus-tuf-armoury`) resolve o driver por `ASUSTUF_DRIVER_ROOT`,
 `<repo>/driver` (submódulo), `/usr/local/lib/asustuf-control` (pacote) ou
@@ -87,8 +93,18 @@ sh bin/asustuf-mux-status --sysfs-only
 sudo sh bin/asustuf-mux-status --force-diag
 ```
 
-O preflight carrega o `asustufmux` com `allow_switch=0`, consulta o RM em modo
-somente leitura e descarrega o módulo; **não troca o MUX**.
+O preflight chama primeiro `sh bin/asustuf-mux-compat assert` e recusa cedo
+(modelo DMI FX507VV, kernel, vermagic do módulo e ABI NVIDIA) sem carregar
+nada. Só se compatível ele carrega o `asustufmux` com `allow_switch=0`,
+consulta o RM em modo somente leitura e descarrega o módulo; **não troca o
+MUX**. Para ver o gate sem root:
+
+```bash
+sh bin/asustuf-mux-compat status
+sh bin/asustuf-mux-compat status --json
+sh bin/asustuf-mux-compat assert
+sh bin/asustuf-mux-selftest   # testes sem root, usa fixtures ASUSTUF_MUX_TEST_*
+```
 
 ## Troca ao vivo (experimental; opt-in explícito)
 
@@ -151,8 +167,9 @@ sudo systemctl start asustuf-mux-switch@dgpu.service
 ## Estrutura
 
 - `kernel/`: `asustufmux.c`, `Makefile`, `gen-symvers.sh`, `dkms.conf`.
-- `bin/asustuf-mux-*`: preflight, status, troca ao vivo, fallback WMI, guard
-  de suspensão e `asustuf-mux-stress` (teste de estresse de ciclos).
+- `bin/asustuf-mux-*`: `asustuf-mux-compat` (gate read-only multi-kernel),
+  preflight, status, troca ao vivo, fallback WMI, guard de suspensão,
+  `asustuf-mux-stress` (teste de estresse de ciclos) e `asustuf-mux-selftest`.
 - `systemd/asustuf-mux-switch@.service`: troca opt-in via systemd;
   `systemd/asustuf-mux-suspend-guard`: hook systemd-sleep (Xid 31/154).
 - `packaging/`: `PKGBUILD` do driver (DKMS), `asus-tuf-control.install`, README.
@@ -166,6 +183,9 @@ sudo systemctl start asustuf-mux-switch@dgpu.service
 
 - Nada de ACPI/EC/GPIO/MMIO bruto; mutação só pelo RM da NVIDIA.
 - `allow_switch=0` por padrão; opt-in explícito no módulo, script e unit.
+- Gate multi-kernel `asustuf-mux-compat` somente leitura recusa antes de
+  qualquer `insmod` se DMI não for FX507VV, se o módulo for de outro kernel ou
+  faltar, ou se a ABI NVIDIA divergir; `force=1` nunca libera mutação.
 - Recusa em ABI divergente, DMI não-ASUS, EDID inválido/ausente, NvDDS
   ausente, preflight falho ou display sem `DYNAMIC`.
 - Fallback WMI é rota separada com reboot; nunca chamar `MXDS`/`SGOV`/`DEVS`

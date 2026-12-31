@@ -1,0 +1,544 @@
+#!/bin/sh
+# asustuf-mux-compat - gate SOMENTE LEITURA de compatibilidade do MUX ao vivo.
+#
+# Verifica, sem root, sem rede e sem carregar/descarregar módulo:
+#   - DMI: fabricante ASUS (sys_vendor ou board_vendor) e último token do
+#     product_name separado por `_` com todos os componentes exatamente
+#     `FX507VV` (aceita FX507VV e FX507VV_FX507VV; sem substring; trava de
+#     validação de software, não de detecção);
+#   - display_mux_detected: eDP físico nas duas GPUs (iGPU por vendor PCI e
+#     dGPU por vendor PCI), independente do modelo;
+#   - kernel em execução (uname -r) e vermagic do módulo que seria carregado;
+#   - ABI esperada (ASUSTUFMUX_ABI_VERSION em kernel/asustufmux.c) versus a
+#     versão do driver NVIDIA em /proc/driver/nvidia/version;
+#   - presença/estado de /proc/asustufmux.
+#
+# Resolução do módulo: prefere o módulo instalado para o kernel atual via
+# `modinfo -k <release> -n asustufmux`; se não houver um compatível, usa
+# kernel/asustufmux.ko do checkout. Módulo de outro kernel, ausente, modelo
+# errado ou ABI NVIDIA divergente resultam em recusa (fail closed).
+#
+# Uso:
+#   asustuf-mux-compat status          texto humano
+#   asustuf-mux-compat status --json   JSON válido (sem jq/python)
+#   asustuf-mux-compat assert          rc=0 só se o MUX ao vivo puder ser usado;
+#                                      rc=1 com explicação caso contrário
+#
+# `force=1` nunca é aceito como override para mutação. Este script nunca chama
+# insmod/modprobe/rmmod, nunca escreve em ACPI/EC/GPIO/MMIO e não altera nada.
+#
+# Fixtures de teste sem root (opcionais; ausentes = leitura real do sistema):
+#   ASUSTUF_MUX_TEST_KERNEL_RELEASE   release do kernel (alias: ..._KERNEL)
+#   ASUSTUF_MUX_TEST_PRODUCT_NAME     DMI product_name (alias: ..._MODEL)
+#   ASUSTUF_MUX_TEST_BOARD_NAME       DMI board_name
+#   ASUSTUF_MUX_TEST_SYS_VENDOR       DMI sys_vendor (alias: ..._VENDOR)
+#   ASUSTUF_MUX_TEST_BOARD_VENDOR     DMI board_vendor
+#   ASUSTUF_MUX_TEST_NVIDIA_VERSION   conteúdo/versão de /proc/driver/nvidia/version
+#                                     (alias: ASUSTUF_MUX_TEST_NVIDIA)
+#   ASUSTUF_MUX_TEST_MODINFO          caminho de um modinfo falso (executável)
+#   ASUSTUF_MUX_TEST_LOCAL_MODULE     caminho alternativo para o .ko local
+#   ASUSTUF_MUX_TEST_INSTALLED_MODULE caminho alternativo do módulo instalado
+#                                     (em vez de consultar modinfo -n)
+#   ASUSTUF_MUX_TEST_MODULE_LOADED    0/1 para simular módulo carregado
+#   ASUSTUF_MUX_TEST_PROC_EXISTS      0/1 para simular /proc/asustufmux
+#   ASUSTUF_MUX_TEST_DRM_ROOT         raiz fake de /sys/class/drm (detecção de
+#                                     eDP nas duas GPUs; padrão /sys/class/drm)
+#   ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED  0/1 override direto da detecção
+set -u
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SRC_C="$DIR/kernel/asustufmux.c"
+DEFAULT_LOCAL_KO="$DIR/kernel/asustufmux.ko"
+
+usage() {
+    cat <<'EOF'
+Uso: asustuf-mux-compat status [--json]
+     asustuf-mux-compat assert
+     asustuf-mux-compat --help
+
+  status          mostra estado e motivos em texto
+  status --json   mostra o mesmo estado em JSON (sem dependências externas)
+  assert          rc=0 somente se o MUX ao vivo puder ser usado; rc=1 recusa
+EOF
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        *force*)
+            printf 'ERRO: force=1 não é aceito; este gate é somente leitura e recusa incompatibilidades sem override.\n' >&2
+            exit 2
+            ;;
+    esac
+done
+
+MODE=""
+case "${1:-}" in
+    status)
+        if [ "$#" -eq 1 ]; then
+            MODE=human
+        elif [ "$#" -eq 2 ] && [ "$2" = "--json" ]; then
+            MODE=json
+        else
+            printf 'ERRO: uso inválido para status. Esperado: status [--json]\n' >&2
+            exit 2
+        fi
+        ;;
+    assert)
+        if [ "$#" -ne 1 ]; then
+            printf 'ERRO: assert não aceita argumentos.\n' >&2
+            exit 2
+        fi
+        MODE=assert
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+get_first_line() {
+    [ -r "$1" ] || return 0
+    head -n 1 "$1" 2>/dev/null || true
+}
+
+# --- kernel ---------------------------------------------------------------
+KERNEL_RELEASE=$(uname -r 2>/dev/null || printf 'unknown')
+if [ "${ASUSTUF_MUX_TEST_KERNEL_RELEASE+x}" = x ]; then
+    KERNEL_RELEASE=$ASUSTUF_MUX_TEST_KERNEL_RELEASE
+elif [ "${ASUSTUF_MUX_TEST_KERNEL+x}" = x ]; then
+    KERNEL_RELEASE=$ASUSTUF_MUX_TEST_KERNEL
+fi
+
+# --- DMI ------------------------------------------------------------------
+SYS_VENDOR=$(get_first_line /sys/class/dmi/id/sys_vendor)
+BOARD_VENDOR=$(get_first_line /sys/class/dmi/id/board_vendor)
+PRODUCT_NAME=$(get_first_line /sys/class/dmi/id/product_name)
+BOARD_NAME=$(get_first_line /sys/class/dmi/id/board_name)
+
+if [ "${ASUSTUF_MUX_TEST_SYS_VENDOR+x}" = x ]; then
+    SYS_VENDOR=$ASUSTUF_MUX_TEST_SYS_VENDOR
+elif [ "${ASUSTUF_MUX_TEST_VENDOR+x}" = x ]; then
+    SYS_VENDOR=$ASUSTUF_MUX_TEST_VENDOR
+fi
+if [ "${ASUSTUF_MUX_TEST_BOARD_VENDOR+x}" = x ]; then
+    BOARD_VENDOR=$ASUSTUF_MUX_TEST_BOARD_VENDOR
+fi
+if [ "${ASUSTUF_MUX_TEST_PRODUCT_NAME+x}" = x ]; then
+    PRODUCT_NAME=$ASUSTUF_MUX_TEST_PRODUCT_NAME
+elif [ "${ASUSTUF_MUX_TEST_MODEL+x}" = x ]; then
+    PRODUCT_NAME=$ASUSTUF_MUX_TEST_MODEL
+fi
+if [ "${ASUSTUF_MUX_TEST_BOARD_NAME+x}" = x ]; then
+    BOARD_NAME=$ASUSTUF_MUX_TEST_BOARD_NAME
+fi
+
+MODEL=$PRODUCT_NAME
+[ -n "$MODEL" ] || MODEL=$BOARD_NAME
+
+# --- driver NVIDIA e ABI esperada ----------------------------------------
+NVIDIA_RAW=""
+if [ "${ASUSTUF_MUX_TEST_NVIDIA_VERSION+x}" = x ]; then
+    NVIDIA_RAW=$ASUSTUF_MUX_TEST_NVIDIA_VERSION
+elif [ "${ASUSTUF_MUX_TEST_NVIDIA+x}" = x ]; then
+    NVIDIA_RAW=$ASUSTUF_MUX_TEST_NVIDIA
+else
+    NVIDIA_RAW=$(get_first_line /proc/driver/nvidia/version)
+fi
+NVIDIA_DRIVER=$(printf '%s\n' "$NVIDIA_RAW" | \
+    sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*$/\1/p' | head -n 1)
+if [ -z "$NVIDIA_DRIVER" ]; then
+    NVIDIA_DRIVER=$(printf '%s\n' "$NVIDIA_RAW" | \
+        sed -n 's/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+fi
+
+ABI_EXPECTED=""
+if [ -r "$SRC_C" ]; then
+    ABI_EXPECTED=$(awk '
+        $1 == "#define" && $2 == "ASUSTUFMUX_ABI_VERSION" {
+            v = $3
+            gsub(/"/, "", v)
+            print v
+            exit
+        }' "$SRC_C" 2>/dev/null || true)
+fi
+
+# --- modinfo / resolução do módulo ---------------------------------------
+MODINFO_CMD=""
+if [ "${ASUSTUF_MUX_TEST_MODINFO+x}" = x ]; then
+    MODINFO_CMD=$ASUSTUF_MUX_TEST_MODINFO
+elif command -v modinfo >/dev/null 2>&1; then
+    MODINFO_CMD=$(command -v modinfo)
+fi
+
+LOCAL_KO=$DEFAULT_LOCAL_KO
+if [ "${ASUSTUF_MUX_TEST_LOCAL_MODULE+x}" = x ]; then
+    LOCAL_KO=$ASUSTUF_MUX_TEST_LOCAL_MODULE
+fi
+
+read_vermagic() {
+    _path=$1
+    [ -n "$_path" ] && [ -f "$_path" ] || return 1
+    [ -n "$MODINFO_CMD" ] || return 1
+    _out=$("$MODINFO_CMD" -F vermagic "$_path" 2>/dev/null | head -n 1 || true)
+    _v=$(printf '%s\n' "$_out" | \
+        sed 's/^vermagic:[[:space:]]*//; s/^vermagic=//' | awk '{print $1}')
+    [ -n "$_v" ] || return 1
+    printf '%s\n' "$_v"
+}
+
+INSTALLED_PATH=""
+if [ "${ASUSTUF_MUX_TEST_INSTALLED_MODULE+x}" = x ]; then
+    INSTALLED_PATH=$ASUSTUF_MUX_TEST_INSTALLED_MODULE
+elif [ -n "$MODINFO_CMD" ]; then
+    INSTALLED_PATH=$("$MODINFO_CMD" -k "$KERNEL_RELEASE" -n asustufmux 2>/dev/null | head -n 1 || true)
+fi
+
+INSTALLED_EXISTS=0
+if [ -n "$INSTALLED_PATH" ] && [ -f "$INSTALLED_PATH" ]; then
+    INSTALLED_EXISTS=1
+fi
+LOCAL_EXISTS=0
+if [ -n "$LOCAL_KO" ] && [ -f "$LOCAL_KO" ]; then
+    LOCAL_EXISTS=1
+fi
+
+INSTALLED_VERMAGIC=""
+if [ "$INSTALLED_EXISTS" = 1 ]; then
+    INSTALLED_VERMAGIC=$(read_vermagic "$INSTALLED_PATH" || true)
+fi
+LOCAL_VERMAGIC=""
+if [ "$LOCAL_EXISTS" = 1 ]; then
+    LOCAL_VERMAGIC=$(read_vermagic "$LOCAL_KO" || true)
+fi
+
+MODULE_PATH=""
+MODULE_VERMAGIC=""
+MODULE_FOUND=0
+KERNEL_MATCH=0
+
+if [ "$INSTALLED_EXISTS" = 1 ] && [ -n "$INSTALLED_VERMAGIC" ] && \
+   [ "$INSTALLED_VERMAGIC" = "$KERNEL_RELEASE" ]; then
+    # Preferência: módulo instalado para o kernel atual (DKMS/modprobe).
+    MODULE_PATH=$INSTALLED_PATH
+    MODULE_VERMAGIC=$INSTALLED_VERMAGIC
+    MODULE_FOUND=1
+    KERNEL_MATCH=1
+elif [ "$LOCAL_EXISTS" = 1 ] && [ -n "$LOCAL_VERMAGIC" ] && \
+     [ "$LOCAL_VERMAGIC" = "$KERNEL_RELEASE" ]; then
+    MODULE_PATH=$LOCAL_KO
+    MODULE_VERMAGIC=$LOCAL_VERMAGIC
+    MODULE_FOUND=1
+    KERNEL_MATCH=1
+elif [ "$INSTALLED_EXISTS" = 1 ]; then
+    MODULE_PATH=$INSTALLED_PATH
+    MODULE_VERMAGIC=$INSTALLED_VERMAGIC
+    MODULE_FOUND=1
+elif [ "$LOCAL_EXISTS" = 1 ]; then
+    MODULE_PATH=$LOCAL_KO
+    MODULE_VERMAGIC=$LOCAL_VERMAGIC
+    MODULE_FOUND=1
+fi
+
+# --- módulo carregado / /proc/asustufmux ---------------------------------
+is_truthy() {
+    case "$1" in
+        1|yes|YES|true|TRUE|on|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ "${ASUSTUF_MUX_TEST_PROC_EXISTS+x}" = x ]; then
+    if is_truthy "$ASUSTUF_MUX_TEST_PROC_EXISTS"; then PROC_EXISTS=1; else PROC_EXISTS=0; fi
+else
+    if [ -e /proc/asustufmux ]; then PROC_EXISTS=1; else PROC_EXISTS=0; fi
+fi
+
+# --- presença física de display MUX (eDP nas duas GPUs) -------------------
+# Informativo/independente do modelo: um FA607NUQ/ROG com eDP nas duas GPUs
+# aparece com display_mux_detected=true e model_supported=false. O gate de
+# modelo continua sendo trava de validação de software, não de detecção.
+DRM_ROOT=${ASUSTUF_MUX_TEST_DRM_ROOT:-/sys/class/drm}
+if [ "${ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED+x}" = x ]; then
+    if is_truthy "$ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED"; then
+        DISPLAY_MUX_DETECTED=1
+    else
+        DISPLAY_MUX_DETECTED=0
+    fi
+else
+    IG_CARD=""
+    NV_CARD=""
+    for card in "$DRM_ROOT"/card[0-9] "$DRM_ROOT"/card[0-9][0-9]; do
+        [ -e "$card/device/vendor" ] || continue
+        _v=$(cat "$card/device/vendor" 2>/dev/null || true)
+        case "$_v" in
+            0x8086|0x1002)
+                [ -n "$IG_CARD" ] || IG_CARD=$card
+                ;;
+            0x10de)
+                [ -n "$NV_CARD" ] || NV_CARD=$card
+                ;;
+        esac
+    done
+    IG_EDP=0
+    NV_EDP=0
+    if [ -n "$IG_CARD" ]; then
+        for conn in "$IG_CARD"-eDP-*; do
+            if [ -e "$conn/status" ] || [ -d "$conn" ]; then
+                IG_EDP=1
+                break
+            fi
+        done
+    fi
+    if [ -n "$NV_CARD" ]; then
+        for conn in "$NV_CARD"-eDP-*; do
+            if [ -e "$conn/status" ] || [ -d "$conn" ]; then
+                NV_EDP=1
+                break
+            fi
+        done
+    fi
+    if [ "$IG_EDP" = 1 ] && [ "$NV_EDP" = 1 ]; then
+        DISPLAY_MUX_DETECTED=1
+    else
+        DISPLAY_MUX_DETECTED=0
+    fi
+fi
+
+if [ "${ASUSTUF_MUX_TEST_MODULE_LOADED+x}" = x ]; then
+    if is_truthy "$ASUSTUF_MUX_TEST_MODULE_LOADED"; then MODULE_LOADED=1; else MODULE_LOADED=0; fi
+else
+    MODULE_LOADED=0
+    if [ -r /proc/modules ] && grep -q '^asustufmux ' /proc/modules 2>/dev/null; then
+        MODULE_LOADED=1
+    fi
+    if [ -e /sys/module/asustufmux ]; then
+        MODULE_LOADED=1
+    fi
+    if [ "$PROC_EXISTS" = 1 ]; then
+        MODULE_LOADED=1
+    fi
+fi
+
+# --- verificações ---------------------------------------------------------
+REASONS=""
+add_reason() {
+    if [ -z "$REASONS" ]; then
+        REASONS=$1
+    else
+        REASONS="$REASONS
+$1"
+    fi
+}
+
+SYS_VENDOR_LC=$(printf '%s' "$SYS_VENDOR" | tr '[:upper:]' '[:lower:]')
+BOARD_VENDOR_LC=$(printf '%s' "$BOARD_VENDOR" | tr '[:upper:]' '[:lower:]')
+MODEL_CHECK=$PRODUCT_NAME
+[ -n "$MODEL_CHECK" ] || MODEL_CHECK=$BOARD_NAME
+# Mesma regra do gate Rust model_is_fx507vv: último token (whitespace) do
+# product_name, dividido por `_`, com TODOS os componentes exatamente FX507VV.
+MODEL_LAST=$(printf '%s' "$MODEL_CHECK" | tr '\n\r\t' '   ' | \
+    awk '{ if (NF > 0) print $NF }')
+MODEL_TOKEN_OK=0
+if [ -n "$MODEL_LAST" ]; then
+    MODEL_TOKEN_OK=$(printf '%s\n' "$MODEL_LAST" | awk -F'_' '{
+        if ($0 == "") { print 0; exit }
+        for (i = 1; i <= NF; i++) {
+            if ($i != "FX507VV") { print 0; exit }
+        }
+        print 1
+    }')
+fi
+
+MODEL_OK=1
+VENDOR_OK=0
+case "$SYS_VENDOR_LC" in
+    asus*) VENDOR_OK=1 ;;
+    *)
+        case "$BOARD_VENDOR_LC" in
+            asus*) VENDOR_OK=1 ;;
+        esac
+        ;;
+esac
+if [ "$VENDOR_OK" != 1 ]; then
+    MODEL_OK=0
+    add_reason "DMI não é ASUS (sys_vendor='${SYS_VENDOR:-vazio}', board_vendor='${BOARD_VENDOR:-vazio}')"
+fi
+if [ "$MODEL_TOKEN_OK" != 1 ]; then
+    MODEL_OK=0
+    add_reason "último token do product_name DMI em '${MODEL:-vazio}' não tem todos os componentes '_' exatamente FX507VV (suporte ao MUX ao vivo validado somente no ASUS TUF FX507VV)"
+fi
+
+NVIDIA_OK=0
+if [ -z "$ABI_EXPECTED" ]; then
+    add_reason "não foi possível ler ASUSTUFMUX_ABI_VERSION de $SRC_C"
+elif [ -z "$NVIDIA_DRIVER" ]; then
+    add_reason "não foi possível ler a versão do driver NVIDIA em /proc/driver/nvidia/version"
+elif [ "$NVIDIA_DRIVER" != "$ABI_EXPECTED" ]; then
+    add_reason "driver NVIDIA ${NVIDIA_DRIVER} difere da ABI esperada ${ABI_EXPECTED}"
+else
+    NVIDIA_OK=1
+fi
+
+if [ "$DISPLAY_MUX_DETECTED" != 1 ]; then
+    add_reason "nenhum conector eDP detectado simultaneamente nas GPUs iGPU e dGPU em $DRM_ROOT (sem display MUX físico detectável)"
+fi
+
+if [ "$MODULE_FOUND" != 1 ]; then
+    add_reason "asustufmux ausente: nenhum módulo instalado para o kernel ${KERNEL_RELEASE} via modinfo -k e ${DEFAULT_LOCAL_KO} não existe"
+elif [ "$KERNEL_MATCH" != 1 ]; then
+    if [ -z "$MODULE_VERMAGIC" ]; then
+        add_reason "não foi possível ler o vermagic de ${MODULE_PATH}; não é possível confirmar compatibilidade com o kernel ${KERNEL_RELEASE}"
+    else
+        add_reason "módulo ${MODULE_PATH} tem vermagic '${MODULE_VERMAGIC}' incompatível com o kernel em execução '${KERNEL_RELEASE}'"
+    fi
+fi
+
+PROC_OK=1
+if [ "$MODULE_LOADED" = 1 ] && [ "$PROC_EXISTS" != 1 ]; then
+    PROC_OK=0
+    add_reason "módulo asustufmux carregado mas /proc/asustufmux está ausente"
+fi
+
+AVAILABLE=0
+if [ "$MODEL_OK" != 1 ]; then
+    STATE=unsupported_model
+elif [ "$MODULE_FOUND" != 1 ]; then
+    STATE=missing_module
+elif [ "$KERNEL_MATCH" != 1 ]; then
+    STATE=kernel_mismatch
+elif [ "$NVIDIA_OK" != 1 ]; then
+    STATE=nvidia_abi_mismatch
+elif [ "$DISPLAY_MUX_DETECTED" != 1 ]; then
+    STATE=no_display_mux
+elif [ "$PROC_OK" != 1 ]; then
+    STATE=proc_missing
+elif [ "$MODULE_LOADED" = 1 ] || [ "$PROC_EXISTS" = 1 ]; then
+    STATE=loaded
+    AVAILABLE=1
+else
+    STATE=ready
+    AVAILABLE=1
+fi
+
+json_escape() {
+    printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | \
+        sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/\r/\\r/g'
+}
+
+json_bool() {
+    if [ "$1" = 1 ]; then
+        printf 'true'
+    else
+        printf 'false'
+    fi
+}
+
+emit_human() {
+    printf 'asustuf-mux compatibilidade (somente leitura)\n'
+    printf 'estado              : %s\n' "$STATE"
+    if [ "$AVAILABLE" = 1 ]; then
+        printf 'disponível          : sim\n'
+    else
+        printf 'disponível          : não\n'
+    fi
+    printf 'modelo              : %s\n' "${MODEL:-desconhecido}"
+    if [ "$MODEL_OK" = 1 ]; then
+        printf 'modelo suportado    : sim (live MUX validado em FX507VV)\n'
+    else
+        printf 'modelo suportado    : não (live MUX validado somente em FX507VV)\n'
+    fi
+    if [ "$DISPLAY_MUX_DETECTED" = 1 ]; then
+        printf 'display MUX físico  : detectado (eDP nas duas GPUs)\n'
+    else
+        printf 'display MUX físico  : não detectado (sem eDP nas duas GPUs)\n'
+    fi
+    printf 'fabricante (DMI)    : sys=%s board=%s\n' "${SYS_VENDOR:-desconhecido}" "${BOARD_VENDOR:-desconhecido}"
+    printf 'kernel em execução  : %s\n' "$KERNEL_RELEASE"
+    printf 'módulo              : %s\n' "${MODULE_PATH:-ausente}"
+    printf 'vermagic do módulo  : %s\n' "${MODULE_VERMAGIC:-ilegível/ausente}"
+    if [ "$MODULE_LOADED" = 1 ]; then
+        printf 'módulo carregado    : sim\n'
+    else
+        printf 'módulo carregado    : não\n'
+    fi
+    if [ "$PROC_EXISTS" = 1 ]; then
+        printf '/proc/asustufmux    : presente\n'
+    else
+        printf '/proc/asustufmux    : ausente\n'
+    fi
+    printf 'driver NVIDIA       : %s (ABI esperada: %s)\n' "${NVIDIA_DRIVER:-desconhecido}" "${ABI_EXPECTED:-desconhecida}"
+    if [ "$NVIDIA_OK" = 1 ]; then
+        printf 'ABI NVIDIA          : OK\n'
+    else
+        printf 'ABI NVIDIA          : divergente/desconhecida\n'
+    fi
+    if [ -n "$REASONS" ]; then
+        printf 'motivos             :\n'
+        printf '%s\n' "$REASONS" | while IFS= read -r r; do
+            [ -n "$r" ] || continue
+            printf '  - %s\n' "$r"
+        done
+    else
+        printf 'motivos             : nenhum\n'
+    fi
+}
+
+emit_json() {
+    REASON_JSON=""
+    if [ -n "$REASONS" ]; then
+        REASON_JSON=$(printf '%s\n' "$REASONS" | while IFS= read -r r; do
+            [ -n "$r" ] || continue
+            e=$(json_escape "$r")
+            if [ -z "${sep:-}" ]; then
+                printf '"%s"' "$e"
+                sep=1
+            else
+                printf ', "%s"' "$e"
+            fi
+        done)
+    fi
+    printf '{\n'
+    printf '  "available": %s,\n' "$(json_bool "$AVAILABLE")"
+    printf '  "state": "%s",\n' "$(json_escape "$STATE")"
+    printf '  "reasons": [%s],\n' "$REASON_JSON"
+    printf '  "model": "%s",\n' "$(json_escape "$MODEL")"
+    printf '  "model_supported": %s,\n' "$(json_bool "$MODEL_OK")"
+    printf '  "display_mux_detected": %s,\n' "$(json_bool "$DISPLAY_MUX_DETECTED")"
+    printf '  "kernel_release": "%s",\n' "$(json_escape "$KERNEL_RELEASE")"
+    printf '  "module_path": "%s",\n' "$(json_escape "$MODULE_PATH")"
+    printf '  "module_vermagic": "%s",\n' "$(json_escape "$MODULE_VERMAGIC")"
+    printf '  "module_loaded": %s,\n' "$(json_bool "$MODULE_LOADED")"
+    printf '  "proc_exists": %s,\n' "$(json_bool "$PROC_EXISTS")"
+    printf '  "nvidia_driver": "%s",\n' "$(json_escape "$NVIDIA_DRIVER")"
+    printf '  "nvidia_abi_expected": "%s",\n' "$(json_escape "$ABI_EXPECTED")"
+    printf '  "nvidia_abi_ok": %s\n' "$(json_bool "$NVIDIA_OK")"
+    printf '}\n'
+}
+
+case "$MODE" in
+    human)
+        emit_human
+        exit 0
+        ;;
+    json)
+        emit_json
+        exit 0
+        ;;
+    assert)
+        if [ "$AVAILABLE" = 1 ]; then
+            printf 'OK: MUX ao vivo disponível (estado=%s, modelo=%s, kernel=%s, módulo=%s, NVIDIA=%s)\n' \
+                "$STATE" "${MODEL:-?}" "$KERNEL_RELEASE" "${MODULE_PATH:-?}" "${NVIDIA_DRIVER:-?}"
+            exit 0
+        fi
+        printf 'RECUSA: MUX ao vivo indisponível (estado=%s). Nada foi carregado ou alterado.\n' "$STATE" >&2
+        printf '%s\n' "$REASONS" | while IFS= read -r r; do
+            [ -n "$r" ] || continue
+            printf '  - %s\n' "$r" >&2
+        done
+        exit 1
+        ;;
+esac

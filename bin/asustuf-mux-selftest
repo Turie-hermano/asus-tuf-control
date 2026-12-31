@@ -1,0 +1,340 @@
+#!/bin/sh
+# asustuf-mux-selftest - testes estáticos/sem root do asustuf-mux-compat.
+#
+# Usa somente fixtures em diretório temporário e variáveis ASUSTUF_MUX_TEST_*;
+# não carrega/descarrega módulo, não lê ACPI/EC/GPIO, não exige root e não
+# altera o sistema. Imprime PASS/FAIL por cenário e um resumo; rc != 0 se
+# algum cenário falhar.
+set -u
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+COMPAT="$DIR/bin/asustuf-mux-compat"
+SRC_C="$DIR/kernel/asustufmux.c"
+
+if [ ! -f "$COMPAT" ]; then
+    printf 'FAIL  compat ausente: %s\n' "$COMPAT"
+    exit 1
+fi
+
+ABI=$(awk '
+    $1 == "#define" && $2 == "ASUSTUFMUX_ABI_VERSION" {
+        v = $3
+        gsub(/"/, "", v)
+        print v
+        exit
+    }' "$SRC_C" 2>/dev/null || true)
+if [ -z "$ABI" ]; then
+    printf 'FAIL  ASUSTUFMUX_ABI_VERSION não encontrada em %s\n' "$SRC_C"
+    exit 1
+fi
+
+TMPBASE=${TMPDIR:-/tmp}
+TMP="$TMPBASE/asustuf-mux-selftest.$$"
+rm -rf "$TMP"
+mkdir -p "$TMP/local-match" "$TMP/local-other" "$TMP/inst" || exit 1
+# Fixtures de /sys/class/drm: com eDP nas duas GPUs (mux físico) e sem.
+mkdir -p "$TMP/drm-mux/card0/device" "$TMP/drm-mux/card0-eDP-2" \
+    "$TMP/drm-mux/card1/device" "$TMP/drm-mux/card1-eDP-1" \
+    "$TMP/drm-nomux/card0/device" "$TMP/drm-nomux/card0-DP-3" \
+    "$TMP/drm-nomux/card1/device" "$TMP/drm-nomux/card1-eDP-1" || exit 1
+printf '0x10de\n' > "$TMP/drm-mux/card0/device/vendor"
+printf 'connected\n' > "$TMP/drm-mux/card0-eDP-2/status"
+printf '0x8086\n' > "$TMP/drm-mux/card1/device/vendor"
+printf 'connected\n' > "$TMP/drm-mux/card1-eDP-1/status"
+printf '0x10de\n' > "$TMP/drm-nomux/card0/device/vendor"
+printf '0x8086\n' > "$TMP/drm-nomux/card1/device/vendor"
+printf 'connected\n' > "$TMP/drm-nomux/card1-eDP-1/status"
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+# --- fixtures de módulos + modinfo falso ---------------------------------
+: > "$TMP/local-match/asustufmux.ko"
+printf '%s\n' '7.4.0-6-cachyos' > "$TMP/local-match/asustufmux.ko.vermagic"
+: > "$TMP/local-other/asustufmux.ko"
+printf '%s\n' '6.18.68-1-cachyos-lts' > "$TMP/local-other/asustufmux.ko.vermagic"
+: > "$TMP/inst/asustufmux.ko"
+printf '%s\n' '7.4.0-6-cachyos' > "$TMP/inst/asustufmux.ko.vermagic"
+
+cat > "$TMP/modinfo" <<'EOF'
+#!/bin/sh
+mode=""
+field=""
+target=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -k)
+            shift 2
+            ;;
+        -n)
+            mode=name
+            shift
+            ;;
+        -F)
+            field=$2
+            shift 2
+            ;;
+        *)
+            target=$1
+            shift
+            ;;
+    esac
+done
+if [ "$mode" = name ]; then
+    if [ -n "${FAKE_MODINFO_PATH:-}" ] && [ -f "$FAKE_MODINFO_PATH" ]; then
+        printf '%s\n' "$FAKE_MODINFO_PATH"
+        exit 0
+    fi
+    exit 1
+fi
+if [ "$field" = vermagic ] && [ -n "$target" ] && [ -f "$target.vermagic" ]; then
+    printf 'vermagic=%s\n' "$(cat "$target.vermagic")"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$TMP/modinfo"
+
+# --- ambiente base dos fixtures ------------------------------------------
+reset_env() {
+    unset ASUSTUF_MUX_TEST_KERNEL ASUSTUF_MUX_TEST_KERNEL_RELEASE \
+        ASUSTUF_MUX_TEST_MODEL ASUSTUF_MUX_TEST_PRODUCT_NAME \
+        ASUSTUF_MUX_TEST_BOARD_NAME ASUSTUF_MUX_TEST_VENDOR \
+        ASUSTUF_MUX_TEST_SYS_VENDOR ASUSTUF_MUX_TEST_BOARD_VENDOR \
+        ASUSTUF_MUX_TEST_NVIDIA ASUSTUF_MUX_TEST_NVIDIA_VERSION \
+        ASUSTUF_MUX_TEST_MODINFO ASUSTUF_MUX_TEST_LOCAL_MODULE \
+        ASUSTUF_MUX_TEST_INSTALLED_MODULE ASUSTUF_MUX_TEST_MODULE_LOADED \
+        ASUSTUF_MUX_TEST_PROC_EXISTS ASUSTUF_MUX_TEST_DRM_ROOT \
+        ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED FAKE_MODINFO_PATH 2>/dev/null || true
+    export ASUSTUF_MUX_TEST_KERNEL_RELEASE='7.4.0-6-cachyos'
+    export ASUSTUF_MUX_TEST_PRODUCT_NAME='ASUS TUF Gaming F15 FX507VV_FX507VV'
+    export ASUSTUF_MUX_TEST_BOARD_NAME='FX507VV'
+    export ASUSTUF_MUX_TEST_SYS_VENDOR='ASUSTeK COMPUTER INC.'
+    export ASUSTUF_MUX_TEST_BOARD_VENDOR='ASUSTeK COMPUTER INC.'
+    export ASUSTUF_MUX_TEST_NVIDIA_VERSION="NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  $ABI  Release Build  (selftest)"
+    export ASUSTUF_MUX_TEST_MODINFO="$TMP/modinfo"
+    export ASUSTUF_MUX_TEST_LOCAL_MODULE="$TMP/local-match/asustufmux.ko"
+    export ASUSTUF_MUX_TEST_MODULE_LOADED=0
+    export ASUSTUF_MUX_TEST_PROC_EXISTS=0
+    export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-mux"
+    export FAKE_MODINFO_PATH=""
+}
+
+TOTAL=0
+PASSES=0
+FAILS=0
+
+json_str_field() {
+    sed -n 's/^  "'"$1"'": "\(.*\)",\{0,1\}$/\1/p' "$TMP/out.json" | head -n 1
+}
+json_bool_field() {
+    sed -n 's/^  "'"$1"'": \(true\|false\),\{0,1\}$/\1/p' "$TMP/out.json" | head -n 1
+}
+json_valid() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$TMP/out.json" <<'PY' >/dev/null 2>&1
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+req = {"available", "state", "reasons", "model", "model_supported",
+       "display_mux_detected", "kernel_release", "module_path",
+       "module_vermagic", "module_loaded", "proc_exists", "nvidia_driver",
+       "nvidia_abi_expected", "nvidia_abi_ok"}
+assert req <= set(d), sorted(req - set(d))
+assert isinstance(d["available"], bool)
+assert isinstance(d["state"], str)
+assert isinstance(d["reasons"], list)
+assert isinstance(d["model_supported"], bool)
+assert isinstance(d["display_mux_detected"], bool)
+assert isinstance(d["module_loaded"], bool)
+assert isinstance(d["proc_exists"], bool)
+assert isinstance(d["nvidia_abi_ok"], bool)
+PY
+    else
+        # Fallback mínimo sem parser JSON externo.
+        head -n 1 "$TMP/out.json" | grep -q '^{$' || return 1
+        tail -n 1 "$TMP/out.json" | grep -q '^}$' || return 1
+        grep -q '^  "reasons": \[' "$TMP/out.json" || return 1
+    fi
+}
+
+expect_case() {
+    _name=$1
+    _exp_state=$2
+    _exp_avail=$3
+    _exp_assert=$4
+    _extra=${5:-}
+
+    TOTAL=$((TOTAL + 1))
+    _errs=""
+
+    sh "$COMPAT" status --json > "$TMP/out.json" 2> "$TMP/json.err"
+    _jrc=$?
+    [ "$_jrc" = 0 ] || _errs="$_errs json_rc=$_jrc;"
+    [ ! -s "$TMP/json.err" ] || _errs="$_errs json_stderr_nao_vazio;"
+    if ! json_valid; then
+        _errs="$_errs json_invalido;"
+    fi
+
+    _state=$(json_str_field state)
+    _avail=$(json_bool_field available)
+    _reasons_count=$(sed -n 's/^  "reasons": \[\(.*\)\],$/\1/p' "$TMP/out.json" | head -n 1)
+    [ -n "$_state" ] || _errs="$_errs state_ausente;"
+    if [ "$_state" != "$_exp_state" ]; then
+        _errs="$_errs state=$_state(esperado=$_exp_state);"
+    fi
+    if [ "$_avail" != "$_exp_avail" ]; then
+        _errs="$_errs available=$_avail(esperado=$_exp_avail);"
+    fi
+    if [ "$_exp_avail" = false ] && [ -z "$_reasons_count" ]; then
+        _errs="$_errs reasons_vazio_em_recusa;"
+    fi
+
+    _assert_out=$(sh "$COMPAT" assert 2>&1)
+    _arc=$?
+    if [ "$_arc" != "$_exp_assert" ]; then
+        _errs="$_errs assert_rc=$_arc(esperado=$_exp_assert);"
+    fi
+    if [ "$_exp_assert" = 1 ] && [ -z "$_assert_out" ]; then
+        _errs="$_errs assert_sem_explicacao;"
+    fi
+
+    # status humano deve refletir o estado.
+    _human=$(sh "$COMPAT" status 2>&1)
+    case "$_human" in
+        *"estado"*"$_exp_state"*) ;;
+        *) _errs="$_errs status_humano_sem_estado;"
+           ;;
+    esac
+
+    case "$_extra" in
+        loaded)
+            [ "$(json_bool_field module_loaded)" = true ] || _errs="$_errs module_loaded!=true;"
+            [ "$(json_bool_field proc_exists)" = true ] || _errs="$_errs proc_exists!=true;"
+            ;;
+        installed)
+            _mpath=$(json_str_field module_path)
+            case "$_mpath" in
+                "$TMP/inst/asustufmux.ko") ;;
+                *) _errs="$_errs module_path=$_mpath;"
+                   ;;
+            esac
+            [ "$(json_str_field module_vermagic)" = '7.4.0-6-cachyos' ] || \
+                _errs="$_errs module_vermagic_errado;"
+            ;;
+        nvidia_mismatch)
+            [ "$(json_bool_field nvidia_abi_ok)" = false ] || _errs="$_errs nvidia_abi_ok!=false;"
+            [ "$(json_str_field nvidia_abi_expected)" = "$ABI" ] || _errs="$_errs nvidia_abi_expected;"
+            ;;
+        missing_module)
+            [ -z "$(json_str_field module_path)" ] || _errs="$_errs module_path_nao_vazio;"
+            ;;
+        kernel_mismatch)
+            [ "$(json_str_field module_vermagic)" = '6.18.68-1-cachyos-lts' ] || \
+                _errs="$_errs module_vermagic_inesperado;"
+            [ "$(json_bool_field nvidia_abi_ok)" = true ] || _errs="$_errs nvidia_abi_ok;"
+            ;;
+        supported_mux)
+            [ "$(json_bool_field model_supported)" = true ] || _errs="$_errs model_supported!=true;"
+            [ "$(json_bool_field display_mux_detected)" = true ] || _errs="$_errs display_mux_detected!=true;"
+            ;;
+        unsupported_mux)
+            [ "$(json_bool_field model_supported)" = false ] || _errs="$_errs model_supported!=false;"
+            [ "$(json_bool_field display_mux_detected)" = true ] || _errs="$_errs display_mux_detected!=true;"
+            ;;
+        no_mux)
+            [ "$(json_bool_field model_supported)" = true ] || _errs="$_errs model_supported!=true;"
+            [ "$(json_bool_field display_mux_detected)" = false ] || _errs="$_errs display_mux_detected!=false;"
+            ;;
+    esac
+
+    if [ -n "$_errs" ]; then
+        FAILS=$((FAILS + 1))
+        printf 'FAIL  %s:%s\n' "$_name" "$_errs"
+    else
+        PASSES=$((PASSES + 1))
+        printf 'PASS  %s\n' "$_name"
+    fi
+}
+
+# 1) FX507VV compatível, com eDP nas duas GPUs (mux físico), kernel/módulo/ABI OK
+reset_env
+expect_case 'FX507VV compatível (product_name completo, mux físico)' ready true 0 supported_mux
+
+# 1b) formas positivas exatas: FX507VV e FX507VV_FX507VV
+reset_env
+export ASUSTUF_MUX_TEST_PRODUCT_NAME='FX507VV'
+export ASUSTUF_MUX_TEST_BOARD_NAME='FX507VV'
+expect_case 'modelo exato FX507VV' ready true 0 supported_mux
+reset_env
+export ASUSTUF_MUX_TEST_PRODUCT_NAME='FX507VV_FX507VV'
+export ASUSTUF_MUX_TEST_BOARD_NAME='FX507VV'
+expect_case 'modelo exato FX507VV_FX507VV' ready true 0 supported_mux
+
+# 2) kernel incompatível (local de outro kernel, sem módulo instalado)
+reset_env
+export ASUSTUF_MUX_TEST_LOCAL_MODULE="$TMP/local-other/asustufmux.ko"
+expect_case 'kernel incompatível' kernel_mismatch false 1 kernel_mismatch
+
+# 3) NVIDIA divergente
+reset_env
+export ASUSTUF_MUX_TEST_NVIDIA_VERSION='NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  1.2.3  Release Build  (selftest)'
+expect_case 'NVIDIA divergente' nvidia_abi_mismatch false 1 nvidia_mismatch
+
+# 4) módulo ausente
+reset_env
+export ASUSTUF_MUX_TEST_LOCAL_MODULE="$TMP/local-missing/asustufmux.ko"
+expect_case 'módulo ausente' missing_module false 1 missing_module
+
+# 5) outro modelo com mux físico (FA607NUQ) mas sem suporte de software
+reset_env
+export ASUSTUF_MUX_TEST_PRODUCT_NAME='ASUS TUF Gaming A15 FA607NUQ_FA607NUQ'
+export ASUSTUF_MUX_TEST_BOARD_NAME='FA607NUQ'
+expect_case 'outro modelo com mux físico ASUS FA607NUQ' unsupported_model false 1 unsupported_mux
+
+# 5b) negativos de token exato: substring/variações não podem passar
+for _bad_model in FX507VV2 FX507VV_FX507VU FX507VV-X; do
+    reset_env
+    export ASUSTUF_MUX_TEST_PRODUCT_NAME="ASUS TUF Gaming F15 $_bad_model"
+    export ASUSTUF_MUX_TEST_BOARD_NAME="$_bad_model"
+    expect_case "modelo rejeitado por token exato: $_bad_model" unsupported_model false 1 unsupported_mux
+done
+
+# 6) fabricante não-ASUS, mesmo com string FX507VV no modelo e mux físico
+reset_env
+export ASUSTUF_MUX_TEST_SYS_VENDOR='Dell Inc.'
+export ASUSTUF_MUX_TEST_BOARD_VENDOR='Dell Inc.'
+expect_case 'fabricante não-ASUS' unsupported_model false 1 unsupported_mux
+
+# 6b) máquina sem mux físico (sem eDP nas duas GPUs), mesmo modelo suportado
+reset_env
+export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-nomux"
+expect_case 'máquina sem mux físico (FX507VV sem eDP nas duas GPUs)' no_display_mux false 1 no_mux
+
+# 7) módulo instalado via modinfo compatível, sem .ko local
+reset_env
+export ASUSTUF_MUX_TEST_LOCAL_MODULE="$TMP/local-missing/asustufmux.ko"
+export FAKE_MODINFO_PATH="$TMP/inst/asustufmux.ko"
+expect_case 'módulo instalado via modinfo (sem .ko local)' ready true 0 installed
+
+# 8) módulo carregado e /proc/asustufmux presente
+reset_env
+export ASUSTUF_MUX_TEST_MODULE_LOADED=1
+export ASUSTUF_MUX_TEST_PROC_EXISTS=1
+expect_case 'estado carregado (/proc/asustufmux presente)' loaded true 0 loaded
+
+# 9) force=1 nunca é aceito
+TOTAL=$((TOTAL + 1))
+_if_out=$(sh "$COMPAT" status --json force=1 2>&1)
+_if_rc=$?
+if [ "$_if_rc" != 0 ]; then
+    PASSES=$((PASSES + 1))
+    printf 'PASS  force=1 rejeitado\n'
+else
+    FAILS=$((FAILS + 1))
+    printf 'FAIL  force=1 rejeitado: rc=0 saída=%s\n' "$_if_out"
+fi
+
+printf '\nResumo: %s PASS, %s FAIL, %s total\n' "$PASSES" "$FAILS" "$TOTAL"
+if [ "$FAILS" -ne 0 ]; then
+    exit 1
+fi
+exit 0

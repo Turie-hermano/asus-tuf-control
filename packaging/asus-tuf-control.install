@@ -10,26 +10,42 @@ _dkms_version() {
 
 post_install() {
     _ver=$(_dkms_version "$1")
-    dkms add -m "$_dkms_module" -v "$_ver" >/dev/null 2>&1 || true
-    if dkms build -m "$_dkms_module" -v "$_ver"; then
-        dkms install -m "$_dkms_module" -v "$_ver" || true
-    else
+    if ! command -v dkms >/dev/null 2>&1; then
+        _ver=""
+    fi
+    if [ -n "$_ver" ]; then
+        dkms add -m "$_dkms_module" -v "$_ver" >/dev/null 2>&1 || true
+        if dkms build -m "$_dkms_module" -v "$_ver"; then
+            dkms install -m "$_dkms_module" -v "$_ver" || true
+        else
+            printf '%s\n' \
+                "AVISO: falha ao compilar asustufmux $_ver no DKMS." \
+                "Instale os headers do kernel em execução (ex.: linux-cachyos-headers" \
+                "ou linux-headers), garanta o driver NVIDIA open e rode:" \
+                "  sudo dkms install -m $_dkms_module -v $_ver" >&2
+            _ver=""
+        fi
+    fi
+    if [ -z "$_ver" ]; then
         printf '%s\n' \
-            "AVISO: falha ao compilar asustufmux $_ver no DKMS." \
-            "Instale os headers do kernel em execução (ex.: linux-cachyos-headers" \
-            "ou linux-headers), garanta o driver NVIDIA open e rode:" \
-            "  sudo dkms install -m $_dkms_module -v $_ver" >&2
+            "AVISO: DKMS ou headers indisponíveis; nenhum módulo foi compilado." >&2
+        printf '%s\n' \
+            "       O caminho seguro é recusar o MUX ao vivo até compilar com DKMS" \
+            "       (ou usar um .ko compatível com o kernel atual); o restante do" \
+            "       software continua funcionando." >&2
     fi
     cat <<'EOF'
 
-  O módulo asustufmux é carregado somente sob pedido (AUTOINSTALL=no).
-  Rode o preflight read-only antes de qualquer troca de MUX:
+  DKMS AUTOINSTALL=yes apenas compila/instala o módulo para cada kernel.
+  Ele NÃO carrega o asustufmux no boot nem autoriza troca de MUX.
+  Rode o preflight read-only antes de qualquer troca:
 
       sudo asustuf-mux-preflight
 
-  Ele recusa em vez de adivinhar; um INIT_MUX_DATA que falhe pode deixar o
-  estado de mux do GSP travado até o reboot. Tenha um segundo TTY/SSH ou
-  snapshot antes da primeira troca.
+  Ele chama asustuf-mux-compat e recusa se modelo/kernel/vermagic/ABI NVIDIA
+  não casarem; um INIT_MUX_DATA que falhe pode deixar o estado de mux do GSP
+  travado até o reboot. Tenha um segundo TTY/SSH ou snapshot antes da primeira
+  troca.
 
 EOF
 }

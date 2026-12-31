@@ -33,10 +33,11 @@ package() {
     "$pkgdir/usr/share/doc/$pkgname" \
     "$pkgdir/usr/share/licenses/$pkgname"
 
-  # Scripts de driver (preflight/status/switch/fallback WMI) e fontes.
-  install -m755 bin/asustuf-mux-preflight bin/asustuf-mux-status \
-    bin/asustuf-mux-switch bin/asustuf-mux-reboot-wmi \
-    bin/asustuf-mux-suspend-guard bin/asustuf-mux-stress "$libdir/bin/"
+  # Scripts de driver (compat/preflight/status/switch/fallback WMI) e fontes.
+  install -m755 bin/asustuf-mux-compat bin/asustuf-mux-preflight \
+    bin/asustuf-mux-status bin/asustuf-mux-switch \
+    bin/asustuf-mux-reboot-wmi bin/asustuf-mux-suspend-guard \
+    bin/asustuf-mux-stress bin/asustuf-mux-selftest "$libdir/bin/"
   install -m644 kernel/asustufmux.c kernel/Makefile kernel/dkms.conf "$libdir/kernel/"
   install -m755 kernel/gen-symvers.sh "$libdir/kernel/"
 
@@ -63,12 +64,14 @@ package() {
 
   # Scripts shell calculam a raiz por $0/..: wrappers preservam o caminho real.
   for entry in \
+      "asustuf-mux-compat:bin/asustuf-mux-compat" \
       "asustuf-mux-preflight:bin/asustuf-mux-preflight" \
       "asustuf-mux-status:bin/asustuf-mux-status" \
       "asustuf-mux-switch:bin/asustuf-mux-switch" \
       "asustuf-mux-reboot-wmi:bin/asustuf-mux-reboot-wmi" \
       "asustuf-mux-suspend-guard:bin/asustuf-mux-suspend-guard" \
-      "asustuf-mux-stress:bin/asustuf-mux-stress"; do
+      "asustuf-mux-stress:bin/asustuf-mux-stress" \
+      "asustuf-mux-selftest:bin/asustuf-mux-selftest"; do
     name="${entry%%:*}"
     target="${entry#*:}"
     printf '#!/bin/sh\nexec /usr/local/lib/asustuf-control/%s "$@"\n' "$target" \

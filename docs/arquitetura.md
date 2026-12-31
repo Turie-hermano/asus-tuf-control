@@ -49,10 +49,33 @@ segue o caminho do predator-mux:
 - `do_init()` envia `SET_ACPI_ID_MAPPING` + `INIT_MUX_DATA` com os IDs reais do
   painel; IDs ausentes ou fora de faixa são recusados.
 
+### `bin/asustuf-mux-compat`
+
+Gate read-only, sem root/rede, chamado no início do preflight e antes de
+qualquer `insmod` no `asustuf-mux-switch`:
+
+- exige DMI ASUS **e** modelo contendo `FX507VV` (trava de validação; os
+  demais valores — EDID, `_DOD`/`_ADR`, GPUs/conectores — continuam descobertos
+  em runtime, sem hardcode);
+- prefere o módulo instalado para o kernel atual via
+  `modinfo -k <release> -n asustufmux`; senão usa `kernel/asustufmux.ko`;
+- compara `vermagic` com o kernel, `ASUSTUFMUX_ABI_VERSION` com
+  `/proc/driver/nvidia/version` e verifica `/proc/asustufmux`/módulo carregado;
+- `model_supported` (true só para ASUS FX507VV) e `display_mux_detected`
+  (eDP físico nas duas GPUs, independente do modelo); `available` só é true
+  com modelo validado + mux físico detectado + kernel/vermagic + ABI NVIDIA OK;
+- estados: `ready`, `loaded`, `unsupported_model`, `missing_module`,
+  `kernel_mismatch`, `nvidia_abi_mismatch`, `no_display_mux`, `proc_missing`;
+- `status`, `status --json` (JSON válido sem jq) e `assert` (rc=1 com motivo);
+  `force=1` não é aceito. Suporta fixtures `ASUSTUF_MUX_TEST_*` sem root
+  (inclusive `ASUSTUF_MUX_TEST_DRM_ROOT` para eDP nas duas GPUs).
+
 ### `bin/asustuf-mux-preflight`
 
 Executado como root, somente leitura:
 
+- chama `asustuf-mux-compat assert` **antes** de carregar módulo ou avaliar
+  ACPI; incompatibilidade recusa cedo sem efeitos colaterais;
 - valida DMI ASUS, GPUs, eDP nas duas GPUs, EDID real, IDs ACPI;
 - verifica driver `nvidia`, `nvidia_modeset`, exportação de `nvidia_get_rm_ops`
   e igualdade de ABI;
@@ -73,6 +96,9 @@ MUX; carrega o módulo somente sem `allow_switch`.
 - Uso: `sudo ASUSTUF_MUX_OPT_IN=1 sh bin/asustuf-mux-switch dgpu|igpu [full|switch-only]`.
 - Exige alvo explícito e a variável `ASUSTUF_MUX_OPT_IN=1`.
 - No processo pai roda o preflight; só destaca o trabalhador se `PASS`.
+  `load_asustufmux` também roda `asustuf-mux-compat assert` antes de qualquer
+  `insmod`/`modprobe` e nunca usa `force=1`; em falha o caminho aborta sem
+  fallback inseguro.
 - **Sem limite de trocas:** não há trava de quantidade de ciclos por boot. O
   teste de estresse `bin/asustuf-mux-stress --cycles 20` validou **20 ciclos
   (40 trocas)** no mesmo boot com **0 `Xid 13`**, KWin preservado e painel
@@ -136,8 +162,9 @@ não provocar erro `EIO` de escrita no-op.
 Unidade oneshot opt-in, aceita apenas `igpu|dgpu`, procura o script em
 `/usr/lib/asus-tuf-mux/bin`, `/usr/local/lib/asus-tuf-mux/bin`,
 `/usr/local/lib/asustuf/bin` (layout do pacote) ou `/opt/asus-tuf-mux/bin`,
-usa `CHILD=1` para execução inline (sem detach) e define
-`TimeoutStartSec=300`. Não é habilitada no boot. O serviço de sessão
+mantém a superfície estreita (somente `igpu`/`dgpu`) com preflight/compat como
+barreira antes de qualquer `insmod`, usa `CHILD=1` para execução inline (sem
+detach) e define `TimeoutStartSec=300`. Não é habilitada no boot. O serviço de sessão
 `systemd/asustufd.service` (instalado em `/usr/lib/systemd/user/`) executa o
 daemon com `--root /usr/local/lib/asustuf`.
 
@@ -153,9 +180,14 @@ daemon com `--root /usr/local/lib/asustuf`.
   `.ko`/`.o`/`nvidia.symvers`; `packaging/asus-tuf-control.install` registra,
   compila e instala com `dkms add/build/install` para cada kernel (usando
   `${1%-*}` porque o pacman passa `pkgver-pkgrel`). `dkms.conf` usa
-  `PACKAGE_NAME="asustufmux"` e `AUTOINSTALL="no"`, então nada carrega o
-  módulo sem pedido explícito. O `Makefile` regenera `nvidia.symvers` a cada
-  build a partir do `nvidia.ko` do kernel alvo.
+  `PACKAGE_NAME="asustufmux"` e `AUTOINSTALL="yes"`: o DKMS compila/instala o
+  `.ko` para cada kernel novo (caminho multi-kernel), mas **não carrega** o
+  módulo no boot nem autoriza troca. A compatibilidade é barrada em runtime por
+  `asustuf-mux-compat`/preflight e pela trava de ABI/modelo do módulo. Sem
+  DKMS/headers, o fallback seguro é recusar (`kernel_mismatch`/`missing_module`)
+  sem `insmod`. O `Makefile` regenera `nvidia.symvers` a cada build a partir do
+  `nvidia.ko` do kernel alvo (CRC de `nvidia_get_rm_ops` é por kernel/driver);
+  DKMS não resolve mudança de ABI das structs RM da NVIDIA.
 - Em `/usr/local/bin/` os scripts Python viram symlinks (resolvem
   `__file__`); os scripts shell que calculam a raiz por `$0` viram wrappers
   `exec /usr/local/lib/asustuf/<script> "$@"`, para não apontar a raiz para
