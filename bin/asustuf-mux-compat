@@ -7,7 +7,9 @@
 #     `FX507VV` (aceita FX507VV e FX507VV_FX507VV; sem substring; trava de
 #     validação de software, não de detecção);
 #   - display_mux_detected: eDP físico nas duas GPUs (iGPU por vendor PCI e
-#     dGPU por vendor PCI), independente do modelo;
+#     dGPU por vendor PCI) ou eDP em uma GPU + atributo gpu_mux_mode do
+#     asus-wmi (quando o boot no MUX dGPU faz o driver iGPU desabilitar o
+#     conector eDP), independente do modelo;
 #   - kernel em execução (uname -r) e vermagic do módulo que seria carregado;
 #   - ABI esperada (ASUSTUFMUX_ABI_VERSION em kernel/asustufmux.c) versus a
 #     versão do driver NVIDIA em /proc/driver/nvidia/version;
@@ -43,6 +45,8 @@
 #   ASUSTUF_MUX_TEST_PROC_EXISTS      0/1 para simular /proc/asustufmux
 #   ASUSTUF_MUX_TEST_DRM_ROOT         raiz fake de /sys/class/drm (detecção de
 #                                     eDP nas duas GPUs; padrão /sys/class/drm)
+#   ASUSTUF_MUX_TEST_GPU_MUX_ATTR     0/1 para simular a presença do atributo
+#                                     asus-wmi gpu_mux_mode (padrão: sysfs real)
 #   ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED  0/1 override direto da detecção
 set -u
 
@@ -301,7 +305,29 @@ else
             fi
         done
     fi
+    GPU_MUX_ATTR=0
+    if [ "${ASUSTUF_MUX_TEST_GPU_MUX_ATTR+x}" = x ]; then
+        if is_truthy "$ASUSTUF_MUX_TEST_GPU_MUX_ATTR"; then GPU_MUX_ATTR=1; fi
+    else
+        # O atributo gpu_mux_mode do asus-wmi só é exposto quando o firmware
+        # anuncia GPU MUX (ASUS_WMI_DEVID_GPU_MUX / gpu_mux_dev != 0). Em boot
+        # direto na dGPU o i915 pode desabilitar o conector eDP ("failed to
+        # retrieve link info, disabling eDP"), sobrando só o eDP da NVIDIA;
+        # nesse caso o atributo confirma o MUX físico que continua existindo.
+        for attr in \
+            /sys/devices/platform/asus-nb-wmi/gpu_mux_mode \
+            /sys/bus/platform/devices/asus-nb-wmi/gpu_mux_mode \
+            /sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/current_value; do
+            if [ -e "$attr" ]; then
+                GPU_MUX_ATTR=1
+                break
+            fi
+        done
+    fi
+    if [ "$IG_EDP" = 1 ] || [ "$NV_EDP" = 1 ]; then ONE_EDP=1; else ONE_EDP=0; fi
     if [ "$IG_EDP" = 1 ] && [ "$NV_EDP" = 1 ]; then
+        DISPLAY_MUX_DETECTED=1
+    elif [ "$GPU_MUX_ATTR" = 1 ] && [ "$ONE_EDP" = 1 ]; then
         DISPLAY_MUX_DETECTED=1
     else
         DISPLAY_MUX_DETECTED=0
@@ -384,7 +410,7 @@ else
 fi
 
 if [ "$DISPLAY_MUX_DETECTED" != 1 ]; then
-    add_reason "nenhum conector eDP detectado simultaneamente nas GPUs iGPU e dGPU em $DRM_ROOT (sem display MUX físico detectável)"
+    add_reason "nenhum conector eDP nas GPUs iGPU+dGPU nem atributo gpu_mux_mode do asus-wmi em $DRM_ROOT (sem display MUX físico detectável)"
 fi
 
 if [ "$MODULE_FOUND" != 1 ]; then
@@ -452,9 +478,9 @@ emit_human() {
         printf 'modelo suportado    : não (live MUX validado somente em FX507VV)\n'
     fi
     if [ "$DISPLAY_MUX_DETECTED" = 1 ]; then
-        printf 'display MUX físico  : detectado (eDP nas duas GPUs)\n'
+        printf 'display MUX físico  : detectado (eDP nas duas GPUs ou eDP + gpu_mux_mode)\n'
     else
-        printf 'display MUX físico  : não detectado (sem eDP nas duas GPUs)\n'
+        printf 'display MUX físico  : não detectado (sem eDP/gpu_mux_mode nas GPUs)\n'
     fi
     printf 'fabricante (DMI)    : sys=%s board=%s\n' "${SYS_VENDOR:-desconhecido}" "${BOARD_VENDOR:-desconhecido}"
     printf 'kernel em execução  : %s\n' "$KERNEL_RELEASE"

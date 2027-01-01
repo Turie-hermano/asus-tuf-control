@@ -32,15 +32,22 @@ TMPBASE=${TMPDIR:-/tmp}
 TMP="$TMPBASE/asustuf-mux-selftest.$$"
 rm -rf "$TMP"
 mkdir -p "$TMP/local-match" "$TMP/local-other" "$TMP/inst" || exit 1
-# Fixtures de /sys/class/drm: com eDP nas duas GPUs (mux físico) e sem.
+# Fixtures de /sys/class/drm: com eDP nas duas GPUs (mux físico), com eDP só
+# na dGPU (boot direto no MUX dGPU, i915 oculta o eDP) e sem mux.
 mkdir -p "$TMP/drm-mux/card0/device" "$TMP/drm-mux/card0-eDP-2" \
     "$TMP/drm-mux/card1/device" "$TMP/drm-mux/card1-eDP-1" \
+    "$TMP/drm-dgpu/card0/device" "$TMP/drm-dgpu/card0-eDP-1" \
+    "$TMP/drm-dgpu/card1/device" "$TMP/drm-dgpu/card1-DP-1" \
     "$TMP/drm-nomux/card0/device" "$TMP/drm-nomux/card0-DP-3" \
     "$TMP/drm-nomux/card1/device" "$TMP/drm-nomux/card1-eDP-1" || exit 1
 printf '0x10de\n' > "$TMP/drm-mux/card0/device/vendor"
 printf 'connected\n' > "$TMP/drm-mux/card0-eDP-2/status"
 printf '0x8086\n' > "$TMP/drm-mux/card1/device/vendor"
 printf 'connected\n' > "$TMP/drm-mux/card1-eDP-1/status"
+printf '0x10de\n' > "$TMP/drm-dgpu/card0/device/vendor"
+printf 'connected\n' > "$TMP/drm-dgpu/card0-eDP-1/status"
+printf '0x8086\n' > "$TMP/drm-dgpu/card1/device/vendor"
+printf 'disconnected\n' > "$TMP/drm-dgpu/card1-DP-1/status"
 printf '0x10de\n' > "$TMP/drm-nomux/card0/device/vendor"
 printf '0x8086\n' > "$TMP/drm-nomux/card1/device/vendor"
 printf 'connected\n' > "$TMP/drm-nomux/card1-eDP-1/status"
@@ -103,6 +110,7 @@ reset_env() {
         ASUSTUF_MUX_TEST_MODINFO ASUSTUF_MUX_TEST_LOCAL_MODULE \
         ASUSTUF_MUX_TEST_INSTALLED_MODULE ASUSTUF_MUX_TEST_MODULE_LOADED \
         ASUSTUF_MUX_TEST_PROC_EXISTS ASUSTUF_MUX_TEST_DRM_ROOT \
+        ASUSTUF_MUX_TEST_GPU_MUX_ATTR \
         ASUSTUF_MUX_TEST_DISPLAY_MUX_DETECTED FAKE_MODINFO_PATH 2>/dev/null || true
     export ASUSTUF_MUX_TEST_KERNEL_RELEASE='7.4.0-6-cachyos'
     export ASUSTUF_MUX_TEST_PRODUCT_NAME='ASUS TUF Gaming F15 FX507VV_FX507VV'
@@ -115,6 +123,7 @@ reset_env() {
     export ASUSTUF_MUX_TEST_MODULE_LOADED=0
     export ASUSTUF_MUX_TEST_PROC_EXISTS=0
     export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-mux"
+    export ASUSTUF_MUX_TEST_GPU_MUX_ATTR=0
     export FAKE_MODINFO_PATH=""
 }
 
@@ -308,6 +317,18 @@ expect_case 'fabricante não-ASUS' unsupported_model false 1 unsupported_mux
 reset_env
 export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-nomux"
 expect_case 'máquina sem mux físico (FX507VV sem eDP nas duas GPUs)' no_display_mux false 1 no_mux
+
+# 6c) boot direto no MUX dGPU: iGPU oculta o eDP, mas gpu_mux_mode confirma o MUX
+reset_env
+export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-dgpu"
+export ASUSTUF_MUX_TEST_GPU_MUX_ATTR=1
+expect_case 'boot no dGPU com eDP só na dGPU + gpu_mux_mode' ready true 0 supported_mux
+
+# 6d) mesmo cenário sem atributo gpu_mux_mode: continua fail-closed
+reset_env
+export ASUSTUF_MUX_TEST_DRM_ROOT="$TMP/drm-dgpu"
+export ASUSTUF_MUX_TEST_GPU_MUX_ATTR=0
+expect_case 'eDP só na dGPU sem gpu_mux_mode (fail-closed)' no_display_mux false 1 no_mux
 
 # 7) módulo instalado via modinfo compatível, sem .ko local
 reset_env

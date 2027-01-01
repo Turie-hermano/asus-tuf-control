@@ -172,7 +172,20 @@ if [ -n "$IG_CONN" ] && [ -n "$NV_CONN" ]; then
     ok "painel exposto como eDP nas duas GPUs: $(basename "$IG_CONN") + $(basename "$NV_CONN")"
     say "      agora: $(basename "$IG_CONN")=$(cat "$IG_CONN/status" 2>/dev/null || echo '?') $(basename "$NV_CONN")=$(cat "$NV_CONN/status" 2>/dev/null || echo '?')"
 else
-    bad "é preciso conector eDP nas DUAS GPUs (encontrado iGPU='${IG_CONN:-nenhum}' dGPU='${NV_CONN:-nenhum}') - esta máquina não expõe um mux de display"
+    GPU_MUX_ATTR=""
+    for attr in \
+        /sys/devices/platform/asus-nb-wmi/gpu_mux_mode \
+        /sys/bus/platform/devices/asus-nb-wmi/gpu_mux_mode \
+        /sys/class/firmware-attributes/asus-armoury/attributes/gpu_mux_mode/current_value; do
+        if [ -e "$attr" ]; then GPU_MUX_ATTR=$attr; break; fi
+    done
+    if [ -n "$GPU_MUX_ATTR" ] && { [ -n "$IG_CONN" ] || [ -n "$NV_CONN" ]; }; then
+        ok "MUX de display detectado pelo atributo asus-wmi gpu_mux_mode (eDP em uma GPU)"
+        say "      gpu_mux_mode: $GPU_MUX_ATTR=$(cat "$GPU_MUX_ATTR" 2>/dev/null || echo '?')"
+        say "      conectores: iGPU='${IG_CONN:-nenhum}' dGPU='${NV_CONN:-nenhum}' (o driver da GPU sem o painel pode ocultar o eDP no boot)"
+    else
+        bad "é preciso conector eDP nas DUAS GPUs ou eDP em uma GPU + atributo gpu_mux_mode (encontrado iGPU='${IG_CONN:-nenhum}' dGPU='${NV_CONN:-nenhum}' attr='${GPU_MUX_ATTR:-nenhum}') - esta máquina não expõe um mux de display"
+    fi
 fi
 
 # --- 4. identidade EDID do painel ----------------------------------------
