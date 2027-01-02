@@ -1,6 +1,6 @@
 # asus-tuf-control
 
-**Português (Brasil)** | [English overview](#english-overview)
+**Português (Brasil)** | [English](README.en.md)
 
 Projeto pessoal desenvolvido com assistência de IA, validado em hardware próprio.
 
@@ -19,6 +19,9 @@ vivo/fallback WMI, a unidade systemd opt-in e a documentação do driver.
 > brilho por modo (`igpu`/`dgpu`), laboratório noturno e testes finais.
 
 ## English overview
+
+> Full English documentation: [README.en.md](README.en.md). Technical docs
+> under `docs/` have a [bilingual index](docs/README.md).
 
 Personal project developed with AI assistance, validated on my own hardware.
 
@@ -195,7 +198,8 @@ sudo systemctl start asustuf-mux-switch@dgpu.service
   `systemd/asustuf-mux-suspend-guard`: hook systemd-sleep (Xid 31/154).
 - `packaging/`: `PKGBUILD` do driver (DKMS), `asus-tuf-control.install`, README.
 - `docs/`: `arquitetura.md`, `validacao.md`, `recuperacao.md`,
-  `indice-evidencias.md`, `verificacao-futura.md`.
+  `indice-evidencias.md`, `verificacao-futura.md` (índice bilíngue em
+  `docs/README.md`).
 - `data/linux/`: logs de validação do driver no Linux.
 - `reference/`: predator-mux (MIT) e headers do open-gpu-kernel-modules (MIT).
 - Software, UI, GameVisual, testes e laboratório: **asus-tuf-armoury**.
