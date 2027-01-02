@@ -1,5 +1,7 @@
 # asus-tuf-control
 
+**Português (Brasil)** | [English overview](#english-overview)
+
 Projeto pessoal desenvolvido com assistência de IA, validado em hardware próprio.
 
 **Driver de MUX ao vivo para o ASUS TUF Gaming F15 FX507VV** (BIOS
@@ -15,6 +17,25 @@ vivo/fallback WMI, a unidade systemd opt-in e a documentação do driver.
 > pacote `asus-tuf-control`) e fornece UI Qt6/QML + Kirigami, daemon D-Bus em
 > Rust (`asustufd`), helper privilegiado, GameVisual, áudio, bateria/política,
 > brilho por modo (`igpu`/`dgpu`), laboratório noturno e testes finais.
+
+## English overview
+
+Personal project developed with AI assistance, validated on my own hardware.
+
+**Live MUX driver for the ASUS TUF Gaming F15 FX507VV** (BIOS FX507VV.332,
+Intel UHD + RTX 4060 Laptop, BOE0B68 / NE156QHM-NY1 panel).
+
+This repository contains the `asustufmux` kernel module (via the NVIDIA open
+driver RM, ABI `620.85.02`), the live preflight/status/switch/WMI-fallback
+scripts, the opt-in systemd unit and the driver documentation.
+
+> **The software (recreated Armoury / TUF Control) lives in a separate
+> repository:** **[asus-tuf-armoury](https://github.com/Turie-hermano/asus-tuf-armoury)**.
+> It uses this repository as a **required driver** (`driver/` submodule or
+> `asus-tuf-control` package) and provides the Qt6/QML + Kirigami UI, Rust
+> D-Bus daemon (`asustufd`), privileged helper, GameVisual, audio,
+> battery/policy, per-mode brightness (`igpu`/`dgpu`), night lab and final
+> tests.
 
 ## Aviso
 
